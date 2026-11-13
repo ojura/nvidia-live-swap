@@ -31,14 +31,18 @@ There are two ways to install the fix:
   hook's loader checks the new driver's code before the hook attaches to it, so
   the fix works after the update without rebuilding the driver core. The hook
   also guards NVIDIA's shutdown of the GPU against a hang described in
-  [Limitations](#limitations).
+  [Limitations](#limitations), and it corrects NVIDIA's count of its suspends
+  after a hybrid sleep, which otherwise leaves the GPU powered and unusable
+  until a reboot ([WRITEUP.md](WRITEUP.md#waking-from-a-hybrid-sleep)).
 
-nvpcf_hook is experimental. Version 0.1.2 passes the automated tests and builds
-for kernels 6.8.0-149, 7.0.0-38 and 7.0.0-42. On the Legion, with the patched
-driver core also loaded, it has held the messages while the GPU slept, passed
-them on after a wake, and gone through `detach` and `resume` twice. It has not
-been tested with Ubuntu's unchanged driver core, which is the case it is for,
-and not with loading at boot, a reboot or a resume from hibernation.
+nvpcf_hook is experimental. Version 0.1.3 passes the automated tests and builds
+for kernels 6.8.0-149, 7.0.0-42 and 7.0.0-43, and has not been loaded. Version
+0.1.2 has run on the Legion with the patched driver core also loaded: it held
+the messages while the GPU slept, passed them on after a wake, and went through
+`detach` and `resume` twice. 0.1.3 adds the correction of NVIDIA's suspend
+count, which needs a hybrid sleep as its test. The hook has not been tested
+with Ubuntu's unchanged driver core, which is the case it is for, and not with
+loading at boot, a reboot or a resume from hibernation.
 [hook/README.md](hook/README.md#tests-on-the-gpu) lists the tests that have
 run. [Switching from build.sh to
 nvpcf_hook](#switching-from-buildsh-to-nvpcf_hook) describes the first boot
@@ -372,11 +376,11 @@ these commands, the next boot loads the modules without the fix.
 [WRITEUP.md](WRITEUP.md) describes the firmware and driver code behind the
 problem, the two patches, the measurements, and how each script and test works.
 It also describes three things about NVIDIA's 615.71.09 driver on this laptop
-that the repository does not fix: [other wakes of the
+that the patches do not fix: [other wakes of the
 GPU](WRITEUP.md#other-wakes-of-the-gpu), a [resume from
 hibernation](WRITEUP.md#resume-from-hibernation) that failed, and a [wake from
 a hybrid sleep](WRITEUP.md#waking-from-a-hybrid-sleep) after which the GPU
-stays powered and unusable until a reboot.
+stays powered and unusable until a reboot. nvpcf_hook 0.1.3 corrects the third.
 [hook/README.md](hook/README.md) describes nvpcf_hook's design and its checks.
 
 [pr1299]: https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1299

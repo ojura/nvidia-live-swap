@@ -76,8 +76,9 @@ nvpcf_hook's tests of its checker, in a copy of the installed
 /usr/local/lib/nvpcf-hook, with -I and -B as load-hook.sh runs the checker,
 and runs that installed check_nvidia.py with --kernel-source on each NVIDIA
 kernel-open tree in /usr/src. So the installed checker has to find its
-references, expected_dispatcher.c and expected_procfs_wrappers.h, in the
-directory that install-hook.sh filled. This needs at least one
+references, expected_dispatcher.c, expected_procfs_wrappers.h and
+expected_pm_callbacks.c, in the directory that install-hook.sh filled. This
+needs at least one
 /usr/src/nvidia-<version> tree."""
 import hashlib
 import json

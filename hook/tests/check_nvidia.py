@@ -93,8 +93,26 @@ def check_procfs_sources(texts):
         assert 'NV_DEFINE_SINGLE_NVRM_PROCFS_FILE(' + name + ');' in clean
 
 
+# nvpcf_hook runs nv_pmops_restore where NVIDIA's nv_pmops_thaw would run. That
+# is correct only while the restore callback is the inverse of the freeze
+# callback and the thaw callback does nothing, so the complete functions have
+# to match the reference.
+PM_CALLBACKS = ('nvidia_suspend', 'nvidia_resume', 'nv_pmops_freeze', 'nv_pmops_thaw', 'nv_pmops_restore')
+
+
+def check_pm_sources(text):
+    reference = Path(__file__).with_name('expected_pm_callbacks.c').read_text()
+    for name in PM_CALLBACKS:
+        signature, body, _ = function(text, name, raw=True)
+        expected_signature, expected_body, _ = function(reference, name, raw=True)
+        assert signature == expected_signature, (name, 'PM callback declaration changed; source review required')
+        assert c_tokens(body, spliced=True) == c_tokens(expected_body, spliced=True), (
+            name, 'unrecognized PM callback body; source review required')
+
+
 def check_kernel_sources(texts):
     check_procfs_sources(texts)
+    check_pm_sources(texts['nv'])
     expected = {
         'nv_open_device': 'staticintnv_open_device(nv_state_t*nv,nvidia_stack_t*sp)',
         'nv_start_device': 'intnv_start_device(nv_state_t*nv,nvidia_stack_t*sp)',
@@ -217,7 +235,15 @@ def check_sources(texts):
     assert '(buf[i/2] & 0xF)' in body and '(buf[i/2] >> 4)' in body
     assert 'nvidia_dev_block_gc6' in texts['uvm']
     assert 'rm_is_altstack_in_use' in texts['linux'] and '*sp = NULL' in texts['linux']
-    return f'kernel-client ownership, teardown, UUID, callback/dispatcher declarations and control flow; event index {index} < {maximum}'
+    return f'kernel-client ownership, teardown, PM callbacks, UUID, callback/dispatcher declarations and control flow; event index {index} < {maximum}'
+
+
+# The six callbacks of nv_pm_ops. nvpcf_hook redirects nv_pmops_thaw, so that
+# function needs entry instrumentation and an address that the other callbacks
+# do not share: nv_pmops_poweroff has the same body, and a compiler may fold
+# identical functions into one.
+PM_OPS = ('nv_pmops_suspend', 'nv_pmops_resume', 'nv_pmops_freeze', 'nv_pmops_thaw',
+          'nv_pmops_restore', 'nv_pmops_poweroff')
 
 
 # ELF checks verify exact call entries separately from source declarations.
@@ -266,15 +292,18 @@ def check_module(name):
                'nv_procfs_read_power', 'nv_procfs_read_gpu_info',
                'nv_procfs_open_power', 'nv_procfs_open_gpu_info',
                'nv_procfs_release_power', 'nv_procfs_release_gpu_info',
-               'nv_procfs_read_lock_power', 'nv_procfs_read_lock_gpu_info')
+               'nv_procfs_read_lock_power', 'nv_procfs_read_lock_gpu_info') + PM_OPS
     for target in targets:
         assert target in symbols, target
+    addresses = {target: symbols[target] for target in PM_OPS}
+    assert len(set(addresses.values())) == len(PM_OPS), ('PM callbacks share an address', addresses)
 
     def disassemble(target):
         return subprocess.check_output(
             ['objdump', '-dr', '--disassemble=' + target, str(name)], text=True)
 
-    for target in ('nv_open_device', 'nv_start_device', 'nv_shutdown_adapter', 'nv_acpi_nvpcf_event'):
+    for target in ('nv_open_device', 'nv_start_device', 'nv_shutdown_adapter', 'nv_acpi_nvpcf_event',
+                   'nv_pmops_thaw'):
         assert direct_call_to_entry(disassemble(target), target, '__fentry__', symbols,
                                     entry_only=True), ('missing entry instrumentation', target)
     for caller, callee in [('nvidia_dev_get_uuid', 'nv_open_device'),
@@ -290,7 +319,7 @@ def check_module(name):
                            ('nv_procfs_read_lock_power', 'seq_read'),
                            ('nv_procfs_read_lock_gpu_info', 'seq_read')]:
         assert direct_call_to_entry(disassemble(caller), caller, callee, symbols), (caller, callee)
-    print('PASS: linked NVIDIA module has the required device-reference, stack and guard functions, entry instrumentation and calls to exact entries:', name)
+    print('PASS: linked NVIDIA module has the required device-reference, stack, guard and PM callback functions, entry instrumentation and calls to exact entries:', name)
 
 
 
@@ -342,7 +371,7 @@ def main():
         texts = {key: (directory / PATHS[key].removeprefix('kernel-open/')).read_text()
                  for key in ('nv', 'acpi', 'modeset', 'procfs', 'proc_utils')}
         check_kernel_sources(texts)
-        print('PASS: kernel-client and guard source declarations and control flow match the required checks:', directory)
+        print('PASS: kernel-client, guard and PM callback source declarations and control flow match the required checks:', directory)
 
 
 if __name__ == '__main__':

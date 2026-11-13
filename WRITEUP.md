@@ -349,8 +349,8 @@ about four minutes at 50 W.
 
 When the laptop wakes from the suspend of a hybrid sleep, NVIDIA's 615.71.09
 driver goes on treating the GPU as suspended. The GPU then stays powered, and
-the driver refuses requests to it, until a reboot. The repository does not fix
-this.
+the driver refuses requests to it, until a reboot. nvpcf_hook 0.1.3 corrects
+the count that causes this. That correction has not run on the GPU yet.
 
 On 2026-11-12 at 13:23:58, UPower started a hybrid sleep at 4% battery. The
 kernel wrote the image, 11.5 GB before compression, in 17 seconds, and
@@ -419,16 +419,40 @@ sleep. The hook attached again after the wake, and a day later it reported
 `active` with every error count at 0. The count is in NVIDIA's kernel-open
 source, which Ubuntu's core and the patched core share.
 
-Two changes would avoid the state, and neither has been tried:
+nvpcf_hook 0.1.3 undoes the `freeze` callback's increment at the thaw. Its
+guard redirects `nv_pmops_thaw` for the GPU to NVIDIA's own `nv_pmops_restore`
+(`nv.c:5221-5229`), which calls `nvidia_resume`. After a freeze that
+incremented the count, that call decrements it and leaves the GPU suspended.
+Step 3 then ends with the count at 0, step 5 ends with it at 0 again, and the
+notifier's `nvidia_resume` in step 6 resumes the GPU. A resume from the image
+is unchanged, because the image holds the state from before the thaw.
 
-- `CriticalPowerAction=Hibernate` in `/etc/UPower/UPower.conf`, in place of
-  `HybridSleep`. The laptop then powers off after it has written the image and
-  always resumes from the image, which is one of the paths above that count
-  correctly. It depends on the resume from the image, which has not run since
-  the initramfs lost NVIDIA's modules.
-- A `thaw` callback in NVIDIA's driver that undoes the `freeze` callback's
-  increment. This changes NVIDIA's kernel-open source, like the notifier change
-  in the section above.
+The kernel also calls the `thaw` callback when a hibernation fails after the
+devices were frozen, for example when the snapshot cannot be made or another
+device's `freeze` fails (`kernel/power/hibernate.c:465-483` and
+`drivers/base/power/main.c:364`, where `pm_op` returns the `thaw` callback for
+`PM_EVENT_RECOVER` too). By the source, NVIDIA's driver leaves the GPU
+suspended in those cases as well, and the hook's correction covers them.
+
+The correction is right only for a driver whose `thaw` does nothing and whose
+`restore` is the inverse of its `freeze`. So the hook's loader refuses a
+driver whose `nvidia_suspend`, `nvidia_resume`, `nv_pmops_freeze`,
+`nv_pmops_thaw` or `nv_pmops_restore` differs from the 615.71.09 source, token
+for token. These five functions are the same in 595.99.02, 610.57.04,
+615.78.08 and on the main branch of NVIDIA's repository on 2026-11-13, so the
+fault is not limited to this version. `nv_pmops_poweroff` has the same body as
+`nv_pmops_thaw`. A compiler that folded the two into one function would make
+the redirect run at poweroff too, so the loader and the hook refuse a module
+in which the thaw callback shares its address with another callback.
+[hook/README.md](hook/README.md#nvidias-suspend-count-at-thaw) describes the
+guard and its tests. The correction works only while the hook is loaded.
+
+Without the hook, `CriticalPowerAction=Hibernate` in
+`/etc/UPower/UPower.conf`, in place of `HybridSleep`, avoids the state. The
+laptop then powers off after it has written the image and always resumes from
+the image, which is one of the paths above that count correctly. It depends
+on the resume from the image, which has not run since the initramfs lost
+NVIDIA's modules.
 
 ## Scripts
 
@@ -510,8 +534,9 @@ load and looks for `RmDeferNvpcfNotifyIfIdle` with `nm`.
 `swap.sh` runs the installed `load-hook.sh`, which runs the installed checker,
 and the loaded hook comes from the installed DKMS module. So `swap.sh` refuses
 while a copy of `load-hook.sh`, `nvpcf-hookctl`, `check_nvidia.py`,
-`expected_dispatcher.c` or `expected_procfs_wrappers.h` in
-`/usr/local/lib/nvpcf-hook` is missing, differs from the repository's file, or
+`expected_dispatcher.c`, `expected_procfs_wrappers.h` or
+`expected_pm_callbacks.c` in `/usr/local/lib/nvpcf-hook` is missing, differs
+from the repository's file, or
 lacks the executable bit that the repository's file has. It names
 `install-hook.sh`, which installs this version. `lib.sh` lists these files
 for both scripts.
@@ -793,6 +818,10 @@ in detail. In short:
   powered.
 - It intercepts `nv_shutdown_adapter`, as described in [The hang in NVIDIA's
   shutdown](#the-hang-in-nvidias-shutdown).
+- It intercepts `nv_pmops_thaw`, NVIDIA's thaw callback, and runs NVIDIA's
+  restore callback in its place. NVIDIA's suspend count is then right after a
+  hibernation that does not resume from its image, as [Waking from a hybrid
+  sleep](#waking-from-a-hybrid-sleep) describes.
 - It attaches only to the configuration it was checked for: the Legion 7
   16IRX9, DMI vendor `LENOVO` and product `83FD`, whose one NVIDIA GPU,
   `10de:2860`, sits directly on the CPU's PCIe root port, Intel `8086:a70d`, as
@@ -819,8 +848,9 @@ checker on three inputs, and does not run or extract any code from them:
 - the nvidia module file with the build's GNU build ID, for its symbols, its
   ftrace instrumentation and its calls;
 - the version's kernel-open source in `/usr/src/nvidia-<version>`, for the C
-  declarations and roles of the functions that the hook uses, and for the
-  functions behind NVIDIA's GPU files in `/proc` that the hook reads;
+  declarations and roles of the functions that the hook uses, for the
+  functions behind NVIDIA's GPU files in `/proc` that the hook reads, and for
+  the functions that keep NVIDIA's suspend count;
 - NVIDIA's source archive for the version's tag on GitHub, for the source of
   the precompiled driver core, where the dispatcher that the hook observes
   lives.
@@ -979,10 +1009,12 @@ a module.
 
 It installs the files that `lib.sh` lists in `HOOK_TOOLS` as root-owned
 copies in `/usr/local/lib/nvpcf-hook`: `load-hook.sh`, `nvpcf-hookctl`,
-`check_nvidia.py` and two references that `check_nvidia.py` reads from its own
-directory. The checker compares the dispatcher function in NVIDIA's source
-archive with `expected_dispatcher.c`, and NVIDIA's wrappers for its GPU files
-in `/proc` in the kernel-open source with `expected_procfs_wrappers.h`. The
+`check_nvidia.py` and three references that `check_nvidia.py` reads from its
+own directory. The checker compares the dispatcher function in NVIDIA's source
+archive with `expected_dispatcher.c`. In the kernel-open source, it compares
+NVIDIA's wrappers for its GPU files in `/proc` with
+`expected_procfs_wrappers.h`, and the functions that keep NVIDIA's suspend
+count with `expected_pm_callbacks.c`. The
 script installs `nvpcf-hook.service` and enables it. With `--no-enable`, it
 does not enable the unit, and leaves a unit that is enabled already as it is,
 so a first install can be tested before the hook loads at every boot. The
@@ -1218,9 +1250,10 @@ the number of deliveries.
   `hook/tests/check_checker.py`, nvpcf_hook's tests of its checker, in a copy
   of the installed directory, and runs that installed `check_nvidia.py` with
   `--kernel-source` on each NVIDIA kernel-open tree in `/usr/src`. So the
-  installed checker has to find `expected_dispatcher.c` and
-  `expected_procfs_wrappers.h` where `install-hook.sh` put them. This needs at
-  least one `/usr/src/nvidia-<version>` tree.
+  installed checker has to find `expected_dispatcher.c`,
+  `expected_procfs_wrappers.h` and `expected_pm_callbacks.c` where
+  `install-hook.sh` put them. This needs at least one
+  `/usr/src/nvidia-<version>` tree.
 - `make -C hook check` runs nvpcf_hook's own tests, which
   [hook/README.md](hook/README.md) describes.
 - `tests/check_build.py` runs `build.sh` as an ordinary user, against mock

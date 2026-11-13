@@ -296,8 +296,9 @@ else
     done
 fi
 
-# check_nvidia.py reads expected_dispatcher.c and expected_procfs_wrappers.h
-# from its own directory, so they go next to it.
+# check_nvidia.py reads its references, expected_dispatcher.c,
+# expected_procfs_wrappers.h and expected_pm_callbacks.c, from its own
+# directory, so they go next to it.
 for f in "${HOOK_TOOLS[@]}"; do
     mode=0644
     [ -x "$here/$f" ] && mode=0755
