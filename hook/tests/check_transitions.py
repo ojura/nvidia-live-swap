@@ -146,7 +146,7 @@ static unsigned int graces, wait_mask, invalidations, within_calls, redirects;
 static bool joined_work, drain_complete, expect_old_symbols;
 static struct {
     int lock, action, delivery, guard_ops, event_ops;
-    int starting_calls, opening_calls, shutdown_calls, thaw_calls, redirected;
+    int starting_calls, opening_calls, shutdown_calls, unsettled_thaws, redirected;
     u64 thaw_restores, thaw_failures;
     struct kretprobe observer;
     u64 observer_missed_total;
@@ -181,9 +181,9 @@ static struct {
     nvpcf_callback original;
     nv_start_callback original_open, original_start;
     nv_shutdown_callback original_shutdown;
-    nv_pm_callback original_thaw, original_restore;
+    nv_pm_callback original_restore;
     void (*acpi_cleanup)(void);
-    unsigned long open_ip, start_ip, shutdown_ip, thaw_ip;
+    unsigned long open_ip, start_ip, shutdown_ip, thaw_ip, restore_ip;
     void *data, *handle;
 } h;
 static int old_get(const unsigned char *uuid, void *stack)
@@ -212,9 +212,10 @@ static unsigned long ftrace_regs_get_argument(struct ftrace_regs *regs, unsigned
 static void atomic_inc(int *value) { (*value)++; }
 static int atomic_read(const int *value) { return *value; }
 static bool atomic_dec_and_test(int *value) { return --*value == 0; }
+static void atomic_set(int *value, int to) { *value = to; }
+static int atomic_dec_if_positive(int *value) { return *value > 0 ? --*value : *value - 1; }
 #define wake_up_all(queue) ((void)0)
 static int guarded_open(void *a, void *b) { (void)a; (void)b; assert(false); return 0; }
-static int guarded_thaw(struct device *dev);
 static int guarded_start(void *a, void *b);
 static void guarded_shutdown(void *a, void *b, void *c)
 { (void)a; (void)b; (void)c; assert(false); }
@@ -230,7 +231,7 @@ static void assert_old_symbols(void)
            h.original_start == (nv_start_callback)dummy &&
            h.original_shutdown == (nv_shutdown_callback)dummy);
     assert(h.acpi_cleanup == dummy && h.open_ip == 123 && h.start_ip == 123 && h.shutdown_ip == 123);
-    assert(h.thaw_ip == 123 && h.original_thaw && h.original_restore);
+    assert(h.thaw_ip == 123 && h.restore_ip == 123 && h.original_restore);
     assert(h.data == &token && h.handle == &token);
     assert(h.proc_power_show && h.proc_info_show);
 }
@@ -256,7 +257,7 @@ static void record_wait(const char *queue)
     assert((graces & 1u) && !drain_complete);
     if (strstr(queue, "guard_wait")) {
         assert(!(wait_mask & 1u));
-        h.starting_calls = h.opening_calls = h.shutdown_calls = h.thaw_calls = 0;
+        h.starting_calls = h.opening_calls = h.shutdown_calls = 0;
         wait_mask |= 1u;
     } else {
         assert(strstr(queue, "redirect_wait") && !(wait_mask & 2u));
@@ -415,18 +416,23 @@ static int ordinary_start(void *nv, void *sp)
 { (void)nv; (void)sp; ordinary_starts++; effective_error = 0; gpu_info_text = "GPU UUID: GPU-00112233-4455-6677-8899-aabbccddeeff\n"; return 0; }
 static unsigned long event_symaddr(unsigned long address) { return address; }
 /* NVIDIA's suspend count as nvidia_suspend and nvidia_resume keep it, and the
- * PM callbacks that change it (kernel-open/nvidia/nv.c:4748-4932 and 5200-5236
+ * PM callbacks that change it (kernel-open/nvidia/nv.c:4748-4932 and 5176-5236
  * in 615.71.09). The first suspend does the work and sets the flag. While the
  * flag is set, a further suspend only counts. A resume takes one off the
- * count, and resumes the GPU and clears the flag only at zero.
+ * count, and resumes the GPU and clears the flag only at zero. An
+ * uninitialized GPU is left as it is. With PreserveVideoMemoryAllocations,
+ * which the supported configuration has, a callback refuses to suspend a GPU
+ * that NVIDIA's PM notifier has not suspended.
  */
-struct nv_model { bool suspended; int count, suspends, resumes; };
+struct nv_model { bool suspended, uninitialized; int count, suspends, resumes; };
 static struct nv_model nv;
-static int thaw_originals, restore_error;
-static bool folded_thaw;
-static int nvidia_suspend(void)
+static int restore_error;
+static bool folded_thaw, folded_restore;
+static int nvidia_suspend(bool from_notifier)
 {
+    if (nv.uninitialized) return 0;
     if (nv.suspended) { nv.count++; return 0; }
+    if (!from_notifier) return -EIO;
     nv.suspends++;
     nv.suspended = true;
     return 0;
@@ -439,8 +445,16 @@ static int nvidia_resume(void)
     nv.suspended = false;
     return 0;
 }
-static int nv_pmops_freeze(struct device *dev) { (void)dev; return nvidia_suspend(); }
-static int nv_pmops_thaw(struct device *dev) { (void)dev; thaw_originals++; return 0; }
+static int nv_pmops_suspend(struct device *dev)
+{
+    int error = nvidia_suspend(false);
+    (void)dev;
+    if (error) nvidia_resume();
+    return error;
+}
+static int nv_pmops_resume(struct device *dev) { (void)dev; return nvidia_resume(); }
+static int nv_pmops_freeze(struct device *dev) { return nv_pmops_suspend(dev); }
+static int nv_pmops_thaw(struct device *dev) { (void)dev; return 0; }
 static int nv_pmops_restore(struct device *dev)
 { (void)dev; return restore_error ? restore_error : nvidia_resume(); }
 static int nv_pmops_poweroff(struct device *dev) { (void)dev; return 0; }
@@ -467,6 +481,8 @@ static int resolve_nvidia(const char *name, unsigned long *address)
         *address = (unsigned long)nv_pmops_restore;
     if (!strcmp(name, "nvidia:nv_pmops_poweroff"))
         *address = (unsigned long)(folded_thaw ? nv_pmops_thaw : nv_pmops_poweroff);
+    if (!strcmp(name, "nvidia:nv_pmops_resume"))
+        *address = (unsigned long)(folded_restore ? nv_pmops_restore : nv_pmops_resume);
     return 0;
 }
 static int ftrace_set_filter_ip(void *ops, unsigned long ip, int remove, int reset)
@@ -493,7 +509,6 @@ FUNCTIONS = (
     ('void', 'activate_capture', 'void'),
     ('int', 'lifecycle_restore', 'void *unused'),
     ('int', 'guarded_start', 'void *nv, void *sp'),
-    ('int', 'guarded_thaw', 'struct device *dev'),
     ('void', 'guard_hook', 'unsigned long ip, unsigned long parent_ip, struct ftrace_ops *ops, struct ftrace_regs *regs'),
     ('void', 'event_hook', 'unsigned long ip, unsigned long parent_ip, struct ftrace_ops *ops, struct ftrace_regs *regs'),
     ('void', 'drain_disabled_redirects', 'void'),
@@ -505,6 +520,7 @@ FUNCTIONS = (
     ('int', 'prepare_open_locked', 'void'),
     ('bool', 'waiting_for_initializer', 'int error'),
     ('void', 'resume_work', 'struct work_struct *work'),
+    ('void', 'settle_thaws', 'void'),
     ('int', 'pm_notify', 'struct notifier_block *nb, unsigned long action, void *unused'),
     ('void', 'mark_scope_unavailable', 'void'),
     ('int', 'bus_notify', 'struct notifier_block *nb, unsigned long action, void *dev'),
@@ -528,8 +544,8 @@ static void reset(void)
     kernel_probe_armed = false;
     queued = capture_error = guard_error = rollback_error = drains = self_puts = 0;
     memset(&nv, 0, sizeof(nv));
-    thaw_originals = restore_error = 0;
-    caller_in_hook = folded_thaw = false;
+    restore_error = 0;
+    caller_in_hook = folded_thaw = folded_restore = false;
     old_calls = new_calls = resolutions = 0;
     graces = wait_mask = invalidations = within_calls = redirects = 0;
     joined_work = drain_complete = expect_old_symbols = false;
@@ -579,11 +595,11 @@ static void test_actual_drain(void)
     reset();
     h.nvidia_module = &old_module;
     h.guard_accepting = h.accepting = h.replay.enabled = true;
-    h.starting_calls = h.opening_calls = h.shutdown_calls = h.thaw_calls = h.redirected = 1;
+    h.starting_calls = h.opening_calls = h.shutdown_calls = h.redirected = 1;
     drain_disabled_redirects();
     assert(graces == 2 && wait_mask == 3 && joined_work && drain_complete);
     assert(!h.guard_accepting && !h.accepting && !h.replay.enabled);
-    assert(!h.starting_calls && !h.opening_calls && !h.shutdown_calls && !h.thaw_calls && !h.redirected);
+    assert(!h.starting_calls && !h.opening_calls && !h.shutdown_calls && !h.redirected);
     assert(!invalidations && !within_calls && !redirects && work_joins == 1);
 }
 static void test_disabled_handlers_without_module(void)
@@ -634,8 +650,8 @@ static void test_actual_retirement(void)
         h.original_shutdown = (nv_shutdown_callback)dummy;
         h.original = (nvpcf_callback)dummy;
         h.acpi_cleanup = dummy;
-        h.open_ip = h.start_ip = h.shutdown_ip = h.thaw_ip = 123;
-        h.original_thaw = h.original_restore = nv_pmops_thaw;
+        h.open_ip = h.start_ip = h.shutdown_ip = h.thaw_ip = h.restore_ip = 123;
+        h.original_restore = nv_pmops_restore;
         guard_error = (failure & 1u) ? -ENODEV : 0;
         capture_error = (failure & 2u) ? -ENODEV : 0;
         expect_old_symbols = true;
@@ -648,7 +664,7 @@ static void test_actual_retirement(void)
         assert(h.self_ref && !self_puts && !h.nvidia_module && !h.owner_ops.get);
         assert(!h.original && !h.original_open && !h.original_start && !h.original_shutdown);
         assert(!h.acpi_cleanup && !h.open_ip && !h.start_ip && !h.shutdown_ip);
-        assert(!h.thaw_ip && !h.original_thaw && !h.original_restore);
+        assert(!h.thaw_ip && !h.restore_ip && !h.original_restore);
         assert(!h.data && !h.handle && !h.fine_ops.block && !h.fine_ops.unblock);
         assert(!h.proc_power_show && !h.proc_info_show);
         /* A replacement can even occupy the old module's address. Neither
@@ -1001,89 +1017,185 @@ static void test_actual_observer_reattach(void)
     assert(!start_observer() && kernel_probe_armed);
     puts("PASS: after each detach and resume the observer is registered armed, and the next delivery is observed");
 }
-/* The PM core calls the driver's thaw callback, and ftrace runs the hook's
- * guard at the callback's entry.
+/* The PM core calls a PM callback of NVIDIA's driver, and ftrace runs the
+ * hook's guard at the callback's entry. The guard does not redirect it.
  */
-static int pm_core_thaw(struct device *dev)
+static int pm_call(nv_pm_callback callback, struct device *dev)
 {
-    struct ftrace_regs regs = { { 0, 0, 0 }, (unsigned long)nv_pmops_thaw };
-    guard_hook((unsigned long)nv_pmops_thaw, 2, NULL, &regs);
-    return ((nv_pm_callback)regs.ip)(dev);
+    struct ftrace_regs regs = { { (unsigned long)dev, 0, 0 }, (unsigned long)callback };
+    guard_hook((unsigned long)callback, 2, NULL, &regs);
+    assert(regs.ip == (unsigned long)callback);
+    return callback(dev);
 }
 static void start_thaw_guard(void)
 {
     reset();
     assert(!pin_nvidia_locked());
     assert(!start_guards() && h.guards_registered && h.guard_accepting);
-    assert(h.thaw_ip == (unsigned long)nv_pmops_thaw);
-    assert(h.original_thaw == nv_pmops_thaw && h.original_restore == nv_pmops_restore);
+    assert(h.thaw_ip == (unsigned long)nv_pmops_thaw && h.restore_ip == (unsigned long)nv_pmops_restore);
+    assert(h.original_restore == nv_pmops_restore);
 }
-/* NVIDIA's PM notifier suspends the GPU at PM_HIBERNATION_PREPARE and
- * PM_SUSPEND_PREPARE, and calls nvidia_resume at the matching POST event. The
- * suspend and resume callbacks call nvidia_suspend and nvidia_resume too.
+/* The PM notifiers of a hibernation: the hook's, which has the higher
+ * priority, and then NVIDIA's, which suspends the GPU at PREPARE and calls
+ * nvidia_resume at POST.
  */
-static void test_actual_thaw_balance(void)
+static void hibernation_prepare(void)
+{
+    assert(pm_notify(NULL, PM_HIBERNATION_PREPARE, NULL) == NOTIFY_OK);
+    assert(!nvidia_suspend(true));
+}
+static void hibernation_post(void)
+{
+    assert(pm_notify(NULL, PM_POST_HIBERNATION, NULL) == NOTIFY_DONE);
+    assert(!nvidia_resume());
+}
+static void test_actual_thaw_settlement(void)
 {
     struct device other = { 0 };
     struct nv_model image;
+    int image_unsettled;
     unsigned int guarded;
     /* A hybrid sleep that wakes from its suspend. Without the guard, NVIDIA's
-     * notifier leaves the GPU suspended, as on 2026-11-12.
+     * notifier leaves the GPU suspended, as on 2026-11-12, and a later
+     * suspend does not repair that.
      */
     for (guarded = 0; guarded < 2; ++guarded) {
         start_thaw_guard();
         h.guard_accepting = guarded != 0;
-        assert(!nvidia_suspend() && nv.suspended && !nv.count);
-        assert(!nv_pmops_freeze(&pci.dev) && nv.count == 1);
-        assert(!pm_core_thaw(&pci.dev) && nv.suspended && !h.thaw_calls);
-        assert(nv.count == (guarded ? 0 : 1) && thaw_originals == (guarded ? 0 : 1));
-        assert(h.thaw_restores == guarded && !h.thaw_failures);
-        assert(!nvidia_suspend() && !nvidia_resume());
-        assert(!nvidia_resume() && !nv.count);
-        assert(nv.suspended == !guarded && nv.resumes == (int)guarded && nv.suspends == 1);
+        hibernation_prepare();
+        assert(nv.suspended && !nv.count && nv.suspends == 1);
+        assert(!pm_call(nv_pmops_freeze, &pci.dev) && nv.count == 1);
+        assert(!pm_call(nv_pmops_thaw, &pci.dev) && nv.count == 1);
+        assert(h.unsettled_thaws == (int)guarded);
+        assert(!pm_call(nv_pmops_suspend, &pci.dev) && nv.count == 2);
+        assert(!pm_call(nv_pmops_resume, &pci.dev) && nv.count == 1 && nv.suspended);
+        hibernation_post();
+        assert(!nv.count && !h.unsettled_thaws && h.thaw_restores == guarded && !h.thaw_failures);
+        assert(nv.suspended == !guarded && nv.resumes == (int)guarded);
+        if (!guarded) {
+            assert(pm_notify(NULL, PM_SUSPEND_PREPARE, NULL) == NOTIFY_OK && !nvidia_suspend(true));
+            assert(!pm_call(nv_pmops_suspend, &pci.dev) && !pm_call(nv_pmops_resume, &pci.dev));
+            assert(pm_notify(NULL, PM_POST_SUSPEND, NULL) == NOTIFY_DONE && !nvidia_resume());
+            assert(nv.suspended && !nv.count && !nv.resumes);
+        }
     }
-    /* A hibernation that resumes from its image. The image holds the count
-     * from before the thaw, and NVIDIA's own restore callback takes it off.
+    /* A hibernation that resumes from its image. The image holds the state
+     * from before the thaw, and NVIDIA's own restore takes the count off.
      */
     start_thaw_guard();
-    assert(!nvidia_suspend() && !nv_pmops_freeze(&pci.dev));
+    hibernation_prepare();
+    assert(!pm_call(nv_pmops_freeze, &pci.dev));
     image = nv;
-    assert(!pm_core_thaw(&pci.dev) && !nv.count && nv.suspended);
+    image_unsettled = h.unsettled_thaws;
+    assert(!pm_call(nv_pmops_thaw, &pci.dev) && !pm_call(nv_pmops_poweroff, &pci.dev) && h.unsettled_thaws == 1);
     nv = image;
-    assert(!nv_pmops_restore(&pci.dev) && !nv.count && nv.suspended);
-    assert(!nvidia_resume() && !nv.suspended && nv.resumes == 1);
-    /* A hibernation that fails after the thaw, for example in the image write. */
-    start_thaw_guard();
-    assert(!nvidia_suspend() && !nv_pmops_freeze(&pci.dev) && !pm_core_thaw(&pci.dev));
-    assert(!nvidia_resume() && !nv.suspended && nv.resumes == 1 && !nv.count);
-    /* A plain suspend does not reach the guard. */
-    start_thaw_guard();
-    assert(!nvidia_suspend() && !nvidia_suspend() && nv.count == 1);
-    assert(!nvidia_resume() && !nvidia_resume() && !nv.suspended && nv.resumes == 1);
-    assert(!h.thaw_restores && !thaw_originals);
-    /* A freeze that suspends the GPU itself, because the notifier did not:
-     * the restore callback then resumes it.
+    h.unsettled_thaws = image_unsettled;
+    assert(!pm_call(nv_pmops_restore, &pci.dev) && !nv.count && nv.suspended && !h.unsettled_thaws);
+    hibernation_post();
+    assert(!nv.suspended && nv.resumes == 1 && !h.thaw_restores);
+    /* A hibernation in platform mode that is rolled back after the image was
+     * written: poweroff, then restore. NVIDIA's restore takes the count off,
+     * and NVIDIA's notifier resumes the GPU, as without the hook.
      */
     start_thaw_guard();
-    assert(!nv_pmops_freeze(&pci.dev) && nv.suspended && !nv.count);
-    assert(!pm_core_thaw(&pci.dev) && !nv.suspended && nv.resumes == 1 && h.thaw_restores == 1);
-    /* Another device keeps NVIDIA's thaw, and so does a call from the hook. */
+    hibernation_prepare();
+    assert(!pm_call(nv_pmops_freeze, &pci.dev) && !pm_call(nv_pmops_thaw, &pci.dev) && h.unsettled_thaws == 1);
+    assert(!pm_call(nv_pmops_poweroff, &pci.dev) && !pm_call(nv_pmops_restore, &pci.dev));
+    assert(!nv.count && nv.suspended && !nv.resumes && !h.unsettled_thaws);
+    hibernation_post();
+    assert(!nv.suspended && nv.resumes == 1 && !h.thaw_restores);
+    /* The same after a hybrid sleep whose suspend failed after this device
+     * had suspended and resumed.
+     */
     start_thaw_guard();
-    assert(!nvidia_suspend() && !nv_pmops_freeze(&pci.dev));
-    assert(!pm_core_thaw(&other) && thaw_originals == 1 && nv.count == 1 && !h.thaw_restores && !h.thaw_calls);
+    hibernation_prepare();
+    assert(!pm_call(nv_pmops_freeze, &pci.dev) && !pm_call(nv_pmops_thaw, &pci.dev));
+    assert(!pm_call(nv_pmops_suspend, &pci.dev) && !pm_call(nv_pmops_resume, &pci.dev) && nv.count == 1);
+    assert(!pm_call(nv_pmops_poweroff, &pci.dev) && !pm_call(nv_pmops_restore, &pci.dev) && !nv.count);
+    assert(nv.suspended && !nv.resumes);
+    hibernation_post();
+    assert(!nv.suspended && nv.resumes == 1 && !h.thaw_restores);
+    /* A failed image write, a snapshot that fails after it started, and
+     * hibernate_quiet_exec end with the thaw.
+     */
+    start_thaw_guard();
+    hibernation_prepare();
+    assert(!pm_call(nv_pmops_freeze, &pci.dev) && !pm_call(nv_pmops_thaw, &pci.dev));
+    hibernation_post();
+    assert(!nv.suspended && nv.resumes == 1 && !nv.count && h.thaw_restores == 1);
+    /* An earlier failure, such as another device's failed freeze, ends with
+     * the restore callback.
+     */
+    start_thaw_guard();
+    hibernation_prepare();
+    assert(!pm_call(nv_pmops_freeze, &pci.dev) && !pm_call(nv_pmops_restore, &pci.dev) && !nv.count);
+    hibernation_post();
+    assert(!nv.suspended && nv.resumes == 1 && !h.thaw_restores);
+    /* Two snapshots between one PREPARE and one POST, as /dev/snapshot allows. */
+    start_thaw_guard();
+    hibernation_prepare();
+    assert(!pm_call(nv_pmops_freeze, &pci.dev) && !pm_call(nv_pmops_thaw, &pci.dev));
+    assert(!pm_call(nv_pmops_freeze, &pci.dev) && !pm_call(nv_pmops_thaw, &pci.dev));
+    assert(nv.count == 2 && h.unsettled_thaws == 2);
+    hibernation_post();
+    assert(!nv.suspended && nv.resumes == 1 && !nv.count && h.thaw_restores == 2);
+    /* A plain suspend does not reach the thaw. */
+    start_thaw_guard();
+    assert(pm_notify(NULL, PM_SUSPEND_PREPARE, NULL) == NOTIFY_OK && !nvidia_suspend(true));
+    assert(!pm_call(nv_pmops_suspend, &pci.dev) && !pm_call(nv_pmops_resume, &pci.dev));
+    assert(pm_notify(NULL, PM_POST_SUSPEND, NULL) == NOTIFY_DONE && !nvidia_resume());
+    assert(!nv.suspended && nv.resumes == 1 && !h.thaw_restores && !h.unsettled_thaws);
+    /* An uninitialized GPU: NVIDIA's functions leave it as it is, also when
+     * the hook runs the restore callback.
+     */
+    start_thaw_guard();
+    nv.uninitialized = true;
+    hibernation_prepare();
+    assert(!pm_call(nv_pmops_freeze, &pci.dev) && !pm_call(nv_pmops_thaw, &pci.dev) && h.unsettled_thaws == 1);
+    hibernation_post();
+    assert(!nv.suspended && !nv.suspends && !nv.resumes && !nv.count && h.thaw_restores == 1);
+    /* The freeze of a GPU that the notifier has not suspended fails, and the
+     * PM core does not call the thaw of a device whose freeze failed.
+     */
+    start_thaw_guard();
+    assert(pm_call(nv_pmops_freeze, &pci.dev) == -EIO && !nv.suspended && !nv.count && !h.unsettled_thaws);
+    /* Another device's callbacks and calls from the hook itself do not count,
+     * and a restore without a thaw before it leaves the count at zero.
+     */
+    start_thaw_guard();
+    assert(!pm_call(nv_pmops_thaw, &other) && !h.unsettled_thaws);
     caller_in_hook = true;
-    assert(!pm_core_thaw(&pci.dev) && thaw_originals == 2 && nv.count == 1 && !h.thaw_restores);
+    assert(!pm_call(nv_pmops_thaw, &pci.dev) && !h.unsettled_thaws);
     caller_in_hook = false;
-    /* A failed restore callback is returned to the PM core and counted. */
+    assert(!pm_call(nv_pmops_restore, &pci.dev) && !h.unsettled_thaws);
+    /* A failed restore callback is counted and recorded. */
+    start_thaw_guard();
+    hibernation_prepare();
+    assert(!pm_call(nv_pmops_freeze, &pci.dev) && !pm_call(nv_pmops_thaw, &pci.dev));
     restore_error = -EIO;
-    assert(pm_core_thaw(&pci.dev) == -EIO && h.thaw_restores == 1 && h.thaw_failures == 1);
-    assert(h.last_error == -EIO && !h.thaw_calls && nv.count == 1);
-    /* A build that folds thaw and poweroff into one function is refused. */
-    reset();
-    assert(!pin_nvidia_locked());
-    folded_thaw = true;
-    assert(start_guards() == -EOPNOTSUPP && !h.guards_registered && !h.guard_accepting);
-    puts("PASS: with the thaw guard, NVIDIA's suspend count returns to zero and the GPU resumes after a hybrid sleep's wake, a resume from the image, a failed hibernation and a plain suspend; without it the hybrid sleep's wake leaves the GPU suspended");
+    assert(pm_notify(NULL, PM_POST_HIBERNATION, NULL) == NOTIFY_DONE);
+    assert(h.thaw_restores == 1 && h.thaw_failures == 1 && h.last_error == -EIO && !h.unsettled_thaws);
+    /* Without NVIDIA's driver on the device, the hook does not call it. */
+    start_thaw_guard();
+    hibernation_prepare();
+    assert(!pm_call(nv_pmops_freeze, &pci.dev) && !pm_call(nv_pmops_thaw, &pci.dev));
+    pci.dev.driver = NULL;
+    assert(pm_notify(NULL, PM_POST_HIBERNATION, NULL) == NOTIFY_DONE);
+    assert(!h.thaw_restores && !h.unsettled_thaws && nv.count == 1);
+    /* A new hibernation starts its count at zero. */
+    start_thaw_guard();
+    h.unsettled_thaws = 3;
+    hibernation_prepare();
+    assert(!h.unsettled_thaws);
+    /* A build that folds thaw into poweroff, or restore into resume, is refused. */
+    for (guarded = 0; guarded < 2; ++guarded) {
+        reset();
+        assert(!pin_nvidia_locked());
+        folded_thaw = guarded == 0;
+        folded_restore = guarded != 0;
+        assert(start_guards() == -EOPNOTSUPP && !h.guards_registered && !h.guard_accepting);
+    }
+    puts("PASS: the hook takes the leftover off NVIDIA's suspend count after a hybrid sleep's wake, a hibernation that ends with the thaw, and two snapshots, and leaves a resume from the image, a platform rollback, an earlier failure and a plain suspend to NVIDIA; without the guard the hybrid sleep's wake leaves the GPU suspended");
 }
 static void test_actual_internal_classification(void)
 {
@@ -1174,7 +1286,7 @@ int main(void)
     test_actual_waiting_for_uuid();
     test_actual_scope_resume();
     test_actual_observer_reattach();
-    test_actual_thaw_balance();
+    test_actual_thaw_settlement();
     test_actual_internal_classification();
     puts("PASS: target loss blocks resume; an eligible uninitialized GPU waits; recovery rechecks concurrent loss");
     puts("PASS: lifecycle functions handle restoration, failed unregistration, driver replacement, power-reference recovery, system PM and build-ID checks");
@@ -1186,9 +1298,9 @@ int main(void)
 # built from it has to stop at an assertion.
 MUTATIONS = {
     # Clearing NVIDIA's addresses before the redirected calls have finished.
-    # NVIDIA's thaw in place of its restore, which leaves the count one too
-    # high after a hibernation that does not resume from its image.
-    'thaw-without-restore': ('guarded_thaw', 'ret = h.original_restore(dev);', 'ret = h.original_thaw(dev);'),
+    # A settle step that does not run NVIDIA's restore for the thaws that no
+    # restore followed, which leaves NVIDIA's count one too high.
+    'unsettled-thaws': ('settle_thaws', 'ret = h.original_restore(&h.pci->dev);', 'ret = 0;'),
     'early-clearing': ('module_notify', 'drain_disabled_redirects();',
                        '{ invalidate_nvidia_symbols(); drain_disabled_redirects(); }'),
     # Version 0.1.1: the kretprobe is built once, and only kp.addr is cleared
@@ -1213,7 +1325,7 @@ static void invalidate_nvidia_symbols(void)
 {
     if (h.guards_registered || h.event_registered)
         assert(drain_complete && joined_work && graces >= 2 && wait_mask == 3);
-    assert(!h.starting_calls && !h.opening_calls && !h.shutdown_calls && !h.thaw_calls && !h.redirected);
+    assert(!h.starting_calls && !h.opening_calls && !h.shutdown_calls && !h.redirected);
     assert_old_symbols();
     expect_old_symbols = false;
     invalidate_nvidia_symbols_impl();
@@ -1242,4 +1354,4 @@ with tempfile.TemporaryDirectory(prefix='nvpcf-production-transitions-') as tmp:
         assert execution.returncode == (77 if label else 0), (label, execution.returncode)
     print('PASS: redirected calls finish before NVIDIA pointers are cleared; the test rejects early clearing')
     print('PASS: the test rejects an observer that is registered again with the flags of its last unregistration')
-    print("PASS: the test rejects a thaw guard that runs NVIDIA's thaw in place of its restore")
+    print("PASS: the test rejects a PM notifier that leaves NVIDIA's suspend count as the thaw left it")

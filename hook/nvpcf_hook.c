@@ -83,17 +83,17 @@ static struct {
 	nv_start_callback original_start;
 	nv_start_callback original_open;
 	nv_shutdown_callback original_shutdown;
-	nv_pm_callback original_thaw;
 	nv_pm_callback original_restore;
 	void (*acpi_cleanup)(void);
 	unsigned long start_ip;
 	unsigned long open_ip;
 	unsigned long shutdown_ip;
 	unsigned long thaw_ip;
+	unsigned long restore_ip;
 	atomic_t starting_calls;
 	atomic_t opening_calls;
 	atomic_t shutdown_calls;
-	atomic_t thaw_calls;
+	atomic_t unsettled_thaws;
 	wait_queue_head_t guard_wait;
 	u64 prelock_cleanup_calls;
 	u64 guard_failures;
@@ -391,40 +391,6 @@ static int notrace guarded_open(void *nv, void *sp)
 	return ret;
 }
 
-/* NVIDIA's PM notifier suspends the GPU before a hibernation, and its freeze
- * callback then adds one to its suspend count. Its restore callback takes
- * that one off again, and its thaw callback returns without doing so. After a
- * hibernation that does not resume from its image, for example a hybrid sleep
- * that wakes from its suspend, the count is one too high, and NVIDIA's
- * notifier then leaves the GPU suspended until a reboot. Run the restore
- * callback where the thaw callback would run. It is the inverse of the freeze
- * in both of the freeze's cases: it decrements the count that the freeze
- * incremented, and it resumes a GPU that the freeze itself suspended.
- */
-static int notrace guarded_thaw(struct device *dev)
-{
-	unsigned long flags;
-	int ret;
-
-	if (dev != &h.pci->dev) {
-		ret = h.original_thaw(dev);
-	} else {
-		ret = h.original_restore(dev);
-		spin_lock_irqsave(&h.lock, flags);
-		h.thaw_restores++;
-		if (ret) {
-			h.thaw_failures++;
-			h.last_error = ret;
-		}
-		spin_unlock_irqrestore(&h.lock, flags);
-		if (ret)
-			pr_err("nvpcf_hook: NVIDIA's restore callback failed at thaw: %d\n", ret);
-	}
-	if (atomic_dec_and_test(&h.thaw_calls))
-		wake_up_all(&h.guard_wait);
-	return ret;
-}
-
 static void notrace guard_hook(unsigned long ip, unsigned long parent_ip,
 			       struct ftrace_ops *ops, struct ftrace_regs *regs)
 {
@@ -440,16 +406,23 @@ static void notrace guard_hook(unsigned long ip, unsigned long parent_ip,
 	} else if (ip == h.shutdown_ip) {
 		atomic_inc(&h.shutdown_calls);
 		ftrace_regs_set_instruction_pointer(regs, (unsigned long)guarded_shutdown);
-	} else if (ip == h.thaw_ip) {
-		atomic_inc(&h.thaw_calls);
-		ftrace_regs_set_instruction_pointer(regs, (unsigned long)guarded_thaw);
+	} else if (ip == h.thaw_ip || ip == h.restore_ip) {
+		/* NVIDIA's callback runs unchanged. settle_thaws uses the count of
+		 * the GPU's thaws that no restore has followed.
+		 */
+		if ((struct device *)ftrace_regs_get_argument(regs, 0) != &h.pci->dev)
+			return;
+		if (ip == h.thaw_ip)
+			atomic_inc(&h.unsettled_thaws);
+		else
+			atomic_dec_if_positive(&h.unsettled_thaws);
 	}
 }
 
 static int start_guards(void)
 {
 	unsigned long cleanup_ip, get_ip, put_ip, alloc_ip, free_ip, block_ip, unblock_ip;
-	unsigned long power_show_ip, info_show_ip, restore_ip, poweroff_ip;
+	unsigned long power_show_ip, info_show_ip, poweroff_ip, resume_ip;
 	int ret;
 
 	if (!nh_instance_attach_allowed(h.retirement_failed, h.guards_registered,
@@ -506,18 +479,22 @@ static int start_guards(void)
 	ret = resolve_nvidia("nvidia:nv_pmops_thaw", &h.thaw_ip);
 	if (ret)
 		return ret;
-	ret = resolve_nvidia("nvidia:nv_pmops_restore", &restore_ip);
+	ret = resolve_nvidia("nvidia:nv_pmops_restore", &h.restore_ip);
 	if (ret)
 		return ret;
 	ret = resolve_nvidia("nvidia:nv_pmops_poweroff", &poweroff_ip);
 	if (ret)
 		return ret;
-	/* nv_pmops_poweroff has the same body as nv_pmops_thaw. If the compiler
-	 * folded the two into one function, a redirect of the thaw would also
-	 * run the restore callback at poweroff.
+	ret = resolve_nvidia("nvidia:nv_pmops_resume", &resume_ip);
+	if (ret)
+		return ret;
+	/* nv_pmops_poweroff has the same body as nv_pmops_thaw, and
+	 * nv_pmops_resume the same as nv_pmops_restore. If the compiler folded
+	 * such a pair into one function, the guard would count the wrong
+	 * callbacks.
 	 */
-	if (h.thaw_ip == poweroff_ip || h.thaw_ip == restore_ip) {
-		pr_err("nvpcf_hook: NVIDIA's thaw callback shares its address with another PM callback\n");
+	if (h.thaw_ip == poweroff_ip || h.restore_ip == resume_ip || h.thaw_ip == h.restore_ip) {
+		pr_err("nvpcf_hook: two of NVIDIA's PM callbacks share an address\n");
 		return -EOPNOTSUPP;
 	}
 	h.proc_power_show = (int (*)(struct seq_file *, void *))event_symaddr(power_show_ip);
@@ -531,8 +508,7 @@ static int start_guards(void)
 	h.original_open = (nv_start_callback)event_symaddr(h.open_ip);
 	h.original_start = (nv_start_callback)event_symaddr(h.start_ip);
 	h.original_shutdown = (nv_shutdown_callback)event_symaddr(h.shutdown_ip);
-	h.original_thaw = (nv_pm_callback)event_symaddr(h.thaw_ip);
-	h.original_restore = (nv_pm_callback)event_symaddr(restore_ip);
+	h.original_restore = (nv_pm_callback)event_symaddr(h.restore_ip);
 	h.acpi_cleanup = (void (*)(void))event_symaddr(cleanup_ip);
 	ret = ftrace_set_filter_ip(&h.guard_ops, h.open_ip, 0, 1);
 	if (!ret)
@@ -541,6 +517,8 @@ static int start_guards(void)
 		ret = ftrace_set_filter_ip(&h.guard_ops, h.shutdown_ip, 0, 0);
 	if (!ret)
 		ret = ftrace_set_filter_ip(&h.guard_ops, h.thaw_ip, 0, 0);
+	if (!ret)
+		ret = ftrace_set_filter_ip(&h.guard_ops, h.restore_ip, 0, 0);
 	if (!ret)
 		ret = register_ftrace_function(&h.guard_ops);
 	if (!ret) {
@@ -565,8 +543,7 @@ static int stop_guards(void)
 		h.guards_registered = false;
 	}
 	wait_event(h.guard_wait, !atomic_read(&h.starting_calls) &&
-		   !atomic_read(&h.opening_calls) && !atomic_read(&h.shutdown_calls) &&
-		   !atomic_read(&h.thaw_calls));
+		   !atomic_read(&h.opening_calls) && !atomic_read(&h.shutdown_calls));
 	/* A counter is released before the C epilogue. All replacements run
 	 * in process context; tasks RCU covers that remaining execution.
 	 */
@@ -1690,7 +1667,6 @@ static void invalidate_nvidia_symbols(void)
 	h.original_open = NULL;
 	h.original_start = NULL;
 	h.original_shutdown = NULL;
-	h.original_thaw = NULL;
 	h.original_restore = NULL;
 	h.acpi_cleanup = NULL;
 	h.owner_ops = (struct nh_owner_ops){ 0 };
@@ -1701,6 +1677,7 @@ static void invalidate_nvidia_symbols(void)
 	h.start_ip = 0;
 	h.shutdown_ip = 0;
 	h.thaw_ip = 0;
+	h.restore_ip = 0;
 	h.data = NULL;
 	h.handle = NULL;
 }
@@ -1720,8 +1697,7 @@ static void drain_disabled_redirects(void)
 	spin_unlock_irqrestore(&h.lock, flags);
 	synchronize_rcu_tasks();
 	wait_event(h.guard_wait, !atomic_read(&h.starting_calls) &&
-		!atomic_read(&h.opening_calls) && !atomic_read(&h.shutdown_calls) &&
-		!atomic_read(&h.thaw_calls));
+		!atomic_read(&h.opening_calls) && !atomic_read(&h.shutdown_calls));
 	wait_event(h.redirect_wait, !atomic_read(&h.redirected));
 	cancel_work_sync(&h.replay_work);
 	synchronize_rcu_tasks();
@@ -1782,15 +1758,57 @@ static int module_notify(struct notifier_block *nb, unsigned long action, void *
 	return NOTIFY_DONE;
 }
 
+/* NVIDIA's PM notifier suspends the GPU before a hibernation, and its freeze
+ * callback then adds one to its suspend count. Its restore callback takes
+ * that one off, and its thaw callback does not. A hibernation that ends
+ * without a restore callback, for example a hybrid sleep that wakes from its
+ * suspend, leaves the count one too high. NVIDIA's notifier then only
+ * decrements it at PM_POST_HIBERNATION and leaves the GPU suspended until a
+ * reboot.
+ *
+ * The guard counts the GPU's thaws that no restore has followed. This runs at
+ * PM_POST_HIBERNATION, before NVIDIA's notifier, and calls NVIDIA's restore
+ * callback once for each of them, which decrements the count. The caller
+ * holds the device lock, as the PM core does for the callback, and action.
+ */
+static void settle_thaws(void)
+{
+	unsigned long flags;
+	int ret;
+
+	while (atomic_dec_if_positive(&h.unsettled_thaws) >= 0) {
+		if (!h.guards_registered || !h.original_restore || !h.pci->dev.driver ||
+		    h.pci->dev.driver->owner != h.nvidia_module) {
+			atomic_set(&h.unsettled_thaws, 0);
+			pr_err("nvpcf_hook: NVIDIA's driver is not bound to %s; its suspend count stays as it is\n",
+			       pci_name(h.pci));
+			return;
+		}
+		ret = h.original_restore(&h.pci->dev);
+		spin_lock_irqsave(&h.lock, flags);
+		h.thaw_restores++;
+		if (ret) {
+			h.thaw_failures++;
+			h.last_error = ret;
+		}
+		spin_unlock_irqrestore(&h.lock, flags);
+		if (ret)
+			pr_err("nvpcf_hook: NVIDIA's restore callback failed after a thaw: %d\n", ret);
+	}
+}
+
 static int pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
 {
 	unsigned long flags;
+	bool settle;
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
 	case PM_RESTORE_PREPARE:
 		mutex_lock(&h.action);
+		if (action == PM_HIBERNATION_PREPARE)
+			atomic_set(&h.unsettled_thaws, 0);
 		if (h.guards_registered || h.owner.held) {
 			spin_lock_irqsave(&h.lock, flags);
 			nh_pause_replay(&h.replay);
@@ -1813,11 +1831,19 @@ static int pm_notify(struct notifier_block *nb, unsigned long action, void *unus
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
+		settle = action == PM_POST_HIBERNATION && atomic_read(&h.unsettled_thaws) > 0;
+		/* The device lock precedes action in the hook's lock order. */
+		if (settle)
+			device_lock(&h.pci->dev);
 		mutex_lock(&h.action);
+		if (settle)
+			settle_thaws();
 		if (!h.exiting && h.replay.paused &&
 		    (h.guards_registered || h.owner.held))
 			schedule_work(&h.resume_work);
 		unlock_action();
+		if (settle)
+			device_unlock(&h.pci->dev);
 		break;
 	}
 	return NOTIFY_DONE;
@@ -1950,8 +1976,8 @@ static int status_show(struct seq_file *seq, void *unused)
 		atomic_read(&h.shutdown_calls),
 		(unsigned long long)READ_ONCE(h.prelock_cleanup_calls),
 		(unsigned long long)READ_ONCE(h.guard_failures), h.legacy_blocked);
-	seq_printf(seq, "thaw_calls: %d\nthaw_restores: %llu\nthaw_failures: %llu\n",
-		atomic_read(&h.thaw_calls), (unsigned long long)READ_ONCE(h.thaw_restores),
+	seq_printf(seq, "unsettled_thaws: %d\nthaw_restores: %llu\nthaw_failures: %llu\n",
+		atomic_read(&h.unsettled_thaws), (unsigned long long)READ_ONCE(h.thaw_restores),
 		(unsigned long long)READ_ONCE(h.thaw_failures));
 	seq_printf(seq, "pending_requests: %llu\nreceived_requests: %llu\ndeferred_requests: %llu\n",
 		(unsigned long long)nh_pending(&s), (unsigned long long)s.received,
@@ -2310,7 +2336,7 @@ static int __init hook_init(void)
 	atomic_set(&h.starting_calls, 0);
 	atomic_set(&h.opening_calls, 0);
 	atomic_set(&h.shutdown_calls, 0);
-	atomic_set(&h.thaw_calls, 0);
+	atomic_set(&h.unsettled_thaws, 0);
 	atomic_set(&h.redirected, 0);
 	INIT_WORK(&h.replay_work, replay_work);
 	INIT_WORK(&h.resume_work, resume_work);
@@ -2411,7 +2437,7 @@ static void __exit hook_exit(void)
 		h.observer_registered || atomic_read(&h.redirected) ||
 		h.guards_registered || h.nvidia_ref || h.power_hold ||
 		atomic_read(&h.starting_calls) || atomic_read(&h.opening_calls) ||
-		atomic_read(&h.shutdown_calls) || atomic_read(&h.thaw_calls));
+		atomic_read(&h.shutdown_calls));
 	ftrace_free_filter(&h.event_ops);
 	ftrace_free_filter(&h.guard_ops);
 	destroy_workqueue(h.replay_wq);

@@ -9,8 +9,8 @@ original path.
 
 The hook has two more jobs on the same driver. It guards NVIDIA's shutdown of
 the GPU against a hang ([Shutdown and locking](#shutdown-and-locking)), and it
-corrects NVIDIA's suspend count after a hibernation that does not resume from
-its image ([NVIDIA's suspend count at thaw](#nvidias-suspend-count-at-thaw)).
+corrects NVIDIA's suspend count after a hibernation that leaves it one too high
+([NVIDIA's suspend count at thaw](#nvidias-suspend-count-at-thaw)).
 
 CHANGE notifications do not include new power limits as a payload. One call can
 therefore handle every request that was pending when delivery began. Requests
@@ -324,37 +324,53 @@ this suspend mode.
 NVIDIA's driver suspends the GPU from its PM notifier before a hibernation, and
 its `freeze` callback then adds one to its suspend count. Its `restore`
 callback takes that one off, and its `thaw` callback returns without doing so.
-After a hibernation that does not resume from its image, the count is one too
-high. NVIDIA's notifier then leaves the GPU suspended, and the driver refuses
-requests until a reboot. [WRITEUP.md](../WRITEUP.md#waking-from-a-hybrid-sleep)
-has the steps and the case of 2026-11-12, a hybrid sleep that woke from its
-suspend.
+A hibernation that ends without a `restore` callback therefore leaves the count
+one too high. NVIDIA's notifier then only decrements the count, leaves the GPU
+suspended, and the driver refuses requests until a reboot.
+[WRITEUP.md](../WRITEUP.md#waking-from-a-hybrid-sleep) has the steps and the
+case of 2026-11-12, a hybrid sleep that woke from its suspend.
 
-The hook's guard redirects `nv_pmops_thaw` for the selected GPU to NVIDIA's
-`nv_pmops_restore`. That callback calls `nvidia_resume`, which is the inverse of
-the freeze in both of the freeze's cases: it decrements the count when the
-freeze incremented it, and it resumes the GPU when the freeze itself suspended
-it. For another device the guard calls NVIDIA's thaw. The redirect belongs to
-the same ftrace registration as the shutdown guard, so it is in place in every
-state in which the guards are registered, including `waiting` and `guard-only`,
-and it goes when the guards go. It does not take the hook's lifecycle mutex.
-The PM core calls the thaw in its resume phase with the device lock held, as
-it calls NVIDIA's resume callbacks, which take the same NVIDIA locks.
+The hook's guard counts the calls of `nv_pmops_thaw` for the selected GPU that
+no call of `nv_pmops_restore` has followed. It does not redirect either
+callback, so NVIDIA's own code runs unchanged in both. At
+`PM_POST_HIBERNATION`, the hook's PM notifier calls NVIDIA's `nv_pmops_restore`
+once for each counted thaw. The hook's notifier has the highest priority, so
+this happens before NVIDIA's notifier runs. Each call decrements NVIDIA's
+count, and NVIDIA's notifier then finds the count at zero and resumes the GPU.
+`PM_HIBERNATION_PREPARE` sets the hook's count to zero.
 
-The redirect is correct only for a driver whose `thaw` does nothing and whose
-`restore` is the inverse of its `freeze`. The checker compares
-`nvidia_suspend`, `nvidia_resume`, `nv_pmops_freeze`, `nv_pmops_thaw` and
-`nv_pmops_restore` with `tests/expected_pm_callbacks.c`, token for token, so
-the loader refuses a driver whose thaw starts to undo the freeze itself.
-`nv_pmops_poweroff` has the same body as `nv_pmops_thaw`. If a compiler folded
-the two into one function, the redirect would also run at poweroff. The ELF
-check therefore requires the six callbacks of `nv_pm_ops` at distinct
-addresses, and the hook compares the resolved addresses of the thaw, poweroff
-and restore callbacks again before it registers the guard.
+Where a `restore` callback follows the thaw, the hook does not call anything.
+That is the case after a resume from the image, whose snapshot holds the state
+from before the thaw, and when a hibernation in platform mode is rolled back
+after the image was written, where the kernel calls `poweroff` and then
+`restore`. NVIDIA's own `restore` takes the count off in both cases, and
+NVIDIA's notifier resumes the GPU as it does without the hook.
 
-`thaw_restores` counts the thaws that ran the restore callback, and
-`thaw_failures` those where it returned an error. The hook returns that error
-to the PM core and records it in `last_error`.
+The hook calls the restore callback with the device lock held, as the PM core
+does, and only while NVIDIA's driver is bound to the device. The counting
+belongs to the same ftrace registration as the shutdown guard. It works in
+every state in which the guards are registered, including `waiting` and
+`guard-only`, and it ends when the guards are unregistered. After a failed
+cleanup (`retirement_failed: 1`) the guard does not count, and NVIDIA's count
+stays as NVIDIA leaves it.
+
+The correction is right only for a driver whose `freeze` adds one to the count,
+whose `thaw` does nothing, whose `restore` takes one off, and whose notifier
+calls `nvidia_resume` once with a priority below the hook's. The checker
+compares `nvidia_suspend`, `nvidia_resume`, the six callbacks of `nv_pm_ops`,
+`nv_pm_notifier`, `nv_set_system_power_state`, `nv_resume_devices` and the
+notifier block `nv_pm_nb` with `tests/expected_pm_callbacks.c`, token for
+token, so the loader refuses a driver whose thaw starts to undo the freeze
+itself. `nv_pmops_poweroff` has the same body as `nv_pmops_thaw`, and
+`nv_pmops_resume` the same as `nv_pmops_restore`. If a compiler folded such a
+pair into one function, the guard would count the wrong callbacks. The ELF
+check therefore requires the six callbacks at distinct addresses, and the hook
+compares the resolved addresses again before it registers the guard.
+
+`unsettled_thaws` is the hook's count of thaws that no restore has followed.
+`thaw_restores` counts the restore callbacks that the hook ran, and
+`thaw_failures` those that returned an error, which the hook records in
+`last_error`.
 
 ## Shutdown and locking
 
@@ -526,10 +542,12 @@ The source locations below refer to NVIDIA 615.71.09 unless stated otherwise:
   callbacks, handler ownership, cached methods, cleanup and core API/GPU locks.
 - `kernel-open/nvidia/nv.c:2142-2213`: `nv_shutdown_adapter` disables the adapter
   and releases resources, so global handler cleanup must happen first.
-- `kernel-open/nvidia/nv.c:4748-4932,5200-5229`: `nvidia_suspend`,
-  `nvidia_resume` and the freeze, thaw and restore callbacks, which keep
-  NVIDIA's suspend count. They are token-identical in the four versions above
-  and on the main branch of NVIDIA's repository on 2026-11-13.
+- `kernel-open/nvidia/nv.c:193-195,4630-4664,4748-4991,5112-5236`: the PM
+  notifier and its block, `nvidia_suspend`, `nvidia_resume`,
+  `nv_resume_devices`, `nv_set_system_power_state` and the six callbacks of
+  `nv_pm_ops`, which keep NVIDIA's suspend count. They are token-identical in
+  the four versions above and on the main branch of NVIDIA's repository on
+  2026-11-13.
 - `src/nvidia/src/kernel/rmapi/rmapi.c:682-699` and
   `src/nvidia/src/kernel/gpu/gpu_rmapi.c:624-732`: TLS allocation failure and
   dispatch completion.
@@ -603,14 +621,15 @@ whether that build has the required interfaces.
   the GPU is inactive is ordinary deferral.
 - `observer_missed`: kretprobe misses, including unrelated calls that could not
   obtain an instance before filtering.
-- `redirected`, `starting_calls`, `opening_calls`, `shutdown_calls`,
-  `thaw_calls`: reserved replacement calls that have not yet released their
-  counters.
+- `redirected`, `starting_calls`, `opening_calls`, `shutdown_calls`: reserved
+  replacement calls that have not yet released their counters.
 - `prelock_cleanup_calls`: calls that remove NVIDIA's ACPI handlers before the
   shutdown locks.
 - `guard_failures`: shutdown-guard errors.
-- `thaw_restores`, `thaw_failures`: thaw callbacks of the selected GPU that ran
-  NVIDIA's restore callback, and those where it returned an error.
+- `unsettled_thaws`: thaw callbacks of the selected GPU in the current
+  hibernation that no restore callback has followed.
+- `thaw_restores`, `thaw_failures`: restore callbacks that the hook ran for
+  such thaws at the end of a hibernation, and those that returned an error.
 - `legacy_namespace_blocked`: cached legacy methods that prevent safe cleanup.
 - `stale_pending`: pending requests became undeliverable after device loss.
 - `acknowledged_loss`: requests explicitly accepted as lost.
@@ -693,29 +712,36 @@ clears only `kp.addr` before a later registration, as 0.1.1 did, must fail the
 test.
 
 It also models NVIDIA's suspend count as `nvidia_suspend` and `nvidia_resume`
-keep it, and calls the thaw through the hook's guard handler as the PM core
-would. With the guard, the count returns to zero and the GPU resumes after a
-hybrid sleep that wakes from its suspend, a resume from the image, a
-hibernation that fails after the thaw, and a plain suspend. Without it, the
-model leaves the GPU suspended after the hybrid sleep's wake, as the driver did
-on 2026-11-12. Further cases cover a freeze that suspends the GPU itself,
-another device, a call from the hook's own module, a failed restore callback,
-and a module whose thaw and poweroff callbacks share an address. A guard that
-runs NVIDIA's thaw must fail the test.
+keep it. The cases call NVIDIA's callbacks through the hook's guard handler as
+the PM core would, and run the hook's PM notifier before NVIDIA's. The hook
+takes the leftover off the count, and the GPU resumes, after a hybrid sleep
+that wakes from its suspend, after a hibernation that ends with the thaw, and
+after two snapshots in one hibernation. After a resume from the image, a
+rollback in platform mode, an earlier failure that ends with the restore
+callback, and a plain suspend, the hook does not call anything, and NVIDIA's
+notifier does the resume. Without the guard, the model leaves the GPU
+suspended after the hybrid sleep's wake, as the driver did on 2026-11-12, and
+a later suspend does not repair that. Further cases cover an uninitialized
+GPU, a freeze that fails, another device, a call from the hook's own module, a
+failed restore callback, a device without NVIDIA's driver, and modules whose
+thaw and poweroff or restore and resume callbacks share an address. A hook
+that does not run NVIDIA's restore must fail the test.
 
 The source checker reads archives without extracting or executing their code.
 It compares the dispatcher's complete C token sequence with
-`tests/expected_dispatcher.c`, and the token sequences of the five functions
-behind NVIDIA's suspend count with `tests/expected_pm_callbacks.c`.
+`tests/expected_dispatcher.c`, and the token sequences of NVIDIA's PM
+callbacks, PM notifier and suspend count functions with
+`tests/expected_pm_callbacks.c`.
 Backslash-newline splicing runs before removal of comments and tokenization.
 Comments and whitespace are ignored; an unrecognized code change requires
 source review. ELF checks require calls to exact symbol entries, either
 directly or through PC32/PLT32 relocations on the call displacement with addend
 -4. They reject similarly named functions and offsets that could skip
 instrumentation. They also require the six callbacks of `nv_pm_ops` at distinct
-addresses, with entry instrumentation at `nv_pmops_thaw`. The tests assemble
-accepted and rejected ELF inputs and change source conditions, including an
-assertion that rejects index 177, a thaw that undoes the freeze itself, and a
+addresses, with entry instrumentation at `nv_pmops_thaw` and
+`nv_pmops_restore`. The tests assemble accepted and rejected ELF inputs and
+change source conditions, including an assertion that rejects index 177, a
+thaw that undoes the freeze itself, a notifier block with a priority, and a
 thaw folded into the poweroff callback.
 
 The module compiles against the three header targets above. Compiler-name
@@ -802,13 +828,14 @@ These tests have run on the Legion, all with the patched driver core
     involve the hook. A day later the hook reported `active`, with 172
     requests received and delivered and every error count at 0.
 
-Version 0.1.3 has not been loaded. These tests have not run: the thaw guard,
-with a hybrid sleep that wakes from its suspend, Ubuntu's unpatched driver
-core, loading at boot through `nvpcf-hook.service`, a plain system suspend
-with 0.1.2 or 0.1.3, a reboot or poweroff with the hook attached, a resume from
-hibernation, and recovery after a failed swap, which cannot run while `swap.sh`
-refuses every swap. A patched core can hide an interception defect, so the
-unpatched core has to be tested before the patched core is given up.
+Version 0.1.3 has not been loaded. These tests have not run: the correction
+of NVIDIA's suspend count in a hybrid sleep that wakes from its suspend,
+Ubuntu's unpatched driver core, loading at boot through `nvpcf-hook.service`,
+a plain system suspend with 0.1.2 or 0.1.3, a reboot or poweroff with the hook
+attached, a resume from hibernation, and recovery after a failed swap, which
+cannot run while `swap.sh` refuses every swap. A patched core can hide an
+interception defect, so the unpatched core has to be tested before the patched
+core is given up.
 `tests/check_hook_live.py --at-next-boot` runs the check once after the next
 boot. That run also checks that the unpatched core is loaded and that
 `nvpcf-hook.service` ran, and it reports how the previous boot ended.

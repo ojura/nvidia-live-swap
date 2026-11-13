@@ -116,25 +116,36 @@ def test_pm_sources():
     check = CHECK['check_pm_sources']
     check(reference)
     check(reference.replace('nvl->suspend_count++;', '/* one more */ nvl->suspend_count ++ ;'))
+    check(reference.replace('.notifier_call = nv_pm_notifier,', '.notifier_call   =   nv_pm_notifier ,'))
     thaw = 'int nv_pmops_thaw(\n    struct device *dev\n)\n{\n    return 0;\n}\n'
+    poweroff = 'int nv_pmops_poweroff(\n    struct device *dev\n)\n{\n    return 0;\n}\n'
+    restore = ('int nv_pmops_restore(\n    struct device *dev\n)\n{\n    NV_STATUS status;\n\n'
+               '    status = nvidia_resume(dev, NV_PM_ACTION_RESUME);\n')
     fixtures = {
         'thaw that undoes the freeze itself': (
             thaw, thaw.replace('    return 0;', '    nvidia_resume(dev, NV_PM_ACTION_RESUME);\n    return 0;')),
         'thaw with another parameter': (thaw, thaw.replace('struct device *dev\n', 'struct device *dev,\n    int event\n')),
         'missing thaw': (thaw, ''),
+        'poweroff that counts': (
+            poweroff, poweroff.replace('    return 0;', '    nvidia_suspend(dev, NV_PM_ACTION_HIBERNATE, NV_FALSE);\n    return 0;')),
         'suspend that does not count': ('        nvl->suspend_count++;\n', ''),
         'resume that drops the whole count': ('nvl->suspend_count--;', 'nvl->suspend_count = 0;'),
         'resume that keeps one count': ('if (nvl->suspend_count != 0)', 'if (nvl->suspend_count > 1)'),
-        'restore that does not resume': (
-            '    status = nvidia_resume(dev, NV_PM_ACTION_RESUME);\n    return', '    status = NV_OK;\n    return'),
+        'restore that does not resume': (restore, restore.replace('nvidia_resume(dev, NV_PM_ACTION_RESUME)', 'NV_OK')),
         'freeze through the procfs path': (
             'nvidia_suspend(dev, NV_PM_ACTION_HIBERNATE, NV_FALSE)', 'nvidia_suspend(dev, NV_PM_ACTION_HIBERNATE, NV_TRUE)'),
+        'notifier that resumes a device twice': (
+            '            status = nvidia_resume(nvl->dev, pm_action);\n',
+            '            status = nvidia_resume(nvl->dev, pm_action);\n            status = nvidia_resume(nvl->dev, pm_action);\n'),
+        'notifier that ignores the end of a hibernation': ('    case PM_POST_HIBERNATION:\n', ''),
+        'notifier block with a priority': (
+            '    .notifier_call = nv_pm_notifier,\n};', '    .notifier_call = nv_pm_notifier,\n    .priority = INT_MAX,\n};'),
     }
     for name, (before, after) in fixtures.items():
         assert reference.count(before) == 1, name
         changed = reference.replace(before, after)
         must_reject(lambda: check(changed), name)
-    print(f'PASS: PM callback source check accepts equivalent whitespace/comments and rejects {len(fixtures)} changes to the suspend count and its callbacks')
+    print(f'PASS: PM source check accepts equivalent whitespace/comments and rejects {len(fixtures)} changes to the suspend count, its callbacks and the PM notifier')
 
 
 TARGETS = (
@@ -151,7 +162,7 @@ TARGETS = (
     'single_open', 'single_release', 'seq_read', 'single_open_wrong',
 ) + CHECK['PM_OPS']
 INSTRUMENTED = ('nv_open_device', 'nv_start_device', 'nv_shutdown_adapter', 'nv_acpi_nvpcf_event',
-                'nv_pmops_thaw')
+                'nv_pmops_thaw', 'nv_pmops_restore')
 
 
 def assembly(destination, prefix='', bare=(), folded=None):
@@ -219,11 +230,14 @@ def test_elf():
                 must_reject(lambda: check(binary), name + binary.suffix)
         for binary in build(root, 'wrong-proc-open', 'nv_start_device', wrong_proc_open=True):
             must_reject(lambda: check(binary), 'wrong proc single_open entry')
-        for binary in build(root, 'thaw-without-fentry', 'nv_start_device', bare=('nv_pmops_thaw',)):
-            must_reject_for(lambda: check(binary), 'missing entry instrumentation', 'thaw without fentry' + binary.suffix)
-        for binary in build(root, 'thaw-folded-into-poweroff', 'nv_start_device',
-                            folded=('nv_pmops_thaw', 'nv_pmops_poweroff')):
-            must_reject_for(lambda: check(binary), 'PM callbacks share an address', 'folded thaw' + binary.suffix)
+        for callback in ('nv_pmops_thaw', 'nv_pmops_restore'):
+            for binary in build(root, callback + '-without-fentry', 'nv_start_device', bare=(callback,)):
+                must_reject_for(lambda: check(binary), 'missing entry instrumentation',
+                                callback + ' without fentry' + binary.suffix)
+        for pair in (('nv_pmops_thaw', 'nv_pmops_poweroff'), ('nv_pmops_restore', 'nv_pmops_resume')):
+            for binary in build(root, pair[0] + '-folded', 'nv_start_device', folded=pair):
+                must_reject_for(lambda: check(binary), 'PM callbacks share an address',
+                                ' folded into '.join(pair) + binary.suffix)
     # These textual relocation fixtures also check the relocation's location,
     # which an unrelated adjacent record must not establish.
     match = CHECK['direct_call_to_entry']
@@ -238,7 +252,7 @@ def test_elf():
                      '  1: R_X86_64_64 target-0x4\n', 'caller', 'target', symbols)
     assert not match('  0: e8 00 00 00 00 call 11 <target+0x1>\n', 'caller', 'target', symbols)
     assert not match('  0: e8 00 00 00 00 call 11 <target>\n', 'caller', 'target', symbols)
-    print('PASS: ELF checker accepts exact entries/ENDBR and rejects wrong symbols, offsets, misplaced fentry, invalid relocations, and a thaw callback without fentry or folded into poweroff')
+    print('PASS: ELF checker accepts exact entries/ENDBR and rejects wrong symbols, offsets, misplaced fentry, invalid relocations, thaw or restore callbacks without fentry, and PM callbacks folded into one function')
 
 
 test_source()

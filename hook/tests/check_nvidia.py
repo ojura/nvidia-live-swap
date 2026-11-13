@@ -93,21 +93,39 @@ def check_procfs_sources(texts):
         assert 'NV_DEFINE_SINGLE_NVRM_PROCFS_FILE(' + name + ');' in clean
 
 
-# nvpcf_hook runs nv_pmops_restore where NVIDIA's nv_pmops_thaw would run. That
-# is correct only while the restore callback is the inverse of the freeze
-# callback and the thaw callback does nothing, so the complete functions have
-# to match the reference.
-PM_CALLBACKS = ('nvidia_suspend', 'nvidia_resume', 'nv_pmops_freeze', 'nv_pmops_thaw', 'nv_pmops_restore')
+# The six callbacks of nv_pm_ops. nvpcf_hook counts the calls of nv_pmops_thaw
+# and nv_pmops_restore, so both need entry instrumentation and an address that
+# the other callbacks do not share: nv_pmops_poweroff has the same body as
+# nv_pmops_thaw, nv_pmops_resume the same as nv_pmops_restore, and a compiler
+# may fold identical functions into one.
+PM_OPS = ('nv_pmops_suspend', 'nv_pmops_resume', 'nv_pmops_freeze', 'nv_pmops_thaw',
+          'nv_pmops_restore', 'nv_pmops_poweroff')
+# After a thaw that no restore has followed, nvpcf_hook runs nv_pmops_restore
+# once before NVIDIA's PM notifier resumes the GPU. That is correct only while
+# the freeze adds one to NVIDIA's suspend count, the thaw does nothing, the
+# restore takes one off, and the notifier calls nvidia_resume once, with a
+# priority below the hook's. So the complete functions and the notifier block
+# have to match the reference.
+PM_FUNCTIONS = ('nv_pm_notifier', 'nvidia_suspend', 'nvidia_resume', 'nv_resume_devices',
+                'nv_set_system_power_state') + PM_OPS
+
+
+def notifier_block(text):
+    matches = re.findall(r'static\s+struct\s+notifier_block\s+nv_pm_nb\s*=\s*\{[^}]*\}\s*;', c_text(text))
+    assert len(matches) == 1, ('nv_pm_nb', len(matches))
+    return c_tokens(matches[0], spliced=True)
 
 
 def check_pm_sources(text):
     reference = Path(__file__).with_name('expected_pm_callbacks.c').read_text()
-    for name in PM_CALLBACKS:
+    for name in PM_FUNCTIONS:
         signature, body, _ = function(text, name, raw=True)
         expected_signature, expected_body, _ = function(reference, name, raw=True)
-        assert signature == expected_signature, (name, 'PM callback declaration changed; source review required')
+        assert signature == expected_signature, (name, 'PM function declaration changed; source review required')
         assert c_tokens(body, spliced=True) == c_tokens(expected_body, spliced=True), (
-            name, 'unrecognized PM callback body; source review required')
+            name, 'unrecognized PM function body; source review required')
+    assert notifier_block(text) == notifier_block(reference), (
+        'nv_pm_nb', 'PM notifier block changed; source review required')
 
 
 def check_kernel_sources(texts):
@@ -235,15 +253,7 @@ def check_sources(texts):
     assert '(buf[i/2] & 0xF)' in body and '(buf[i/2] >> 4)' in body
     assert 'nvidia_dev_block_gc6' in texts['uvm']
     assert 'rm_is_altstack_in_use' in texts['linux'] and '*sp = NULL' in texts['linux']
-    return f'kernel-client ownership, teardown, PM callbacks, UUID, callback/dispatcher declarations and control flow; event index {index} < {maximum}'
-
-
-# The six callbacks of nv_pm_ops. nvpcf_hook redirects nv_pmops_thaw, so that
-# function needs entry instrumentation and an address that the other callbacks
-# do not share: nv_pmops_poweroff has the same body, and a compiler may fold
-# identical functions into one.
-PM_OPS = ('nv_pmops_suspend', 'nv_pmops_resume', 'nv_pmops_freeze', 'nv_pmops_thaw',
-          'nv_pmops_restore', 'nv_pmops_poweroff')
+    return f'kernel-client ownership, teardown, PM callbacks and notifier, UUID, callback/dispatcher declarations and control flow; event index {index} < {maximum}'
 
 
 # ELF checks verify exact call entries separately from source declarations.
@@ -303,7 +313,7 @@ def check_module(name):
             ['objdump', '-dr', '--disassemble=' + target, str(name)], text=True)
 
     for target in ('nv_open_device', 'nv_start_device', 'nv_shutdown_adapter', 'nv_acpi_nvpcf_event',
-                   'nv_pmops_thaw'):
+                   'nv_pmops_thaw', 'nv_pmops_restore'):
         assert direct_call_to_entry(disassemble(target), target, '__fentry__', symbols,
                                     entry_only=True), ('missing entry instrumentation', target)
     for caller, callee in [('nvidia_dev_get_uuid', 'nv_open_device'),
@@ -371,7 +381,7 @@ def main():
         texts = {key: (directory / PATHS[key].removeprefix('kernel-open/')).read_text()
                  for key in ('nv', 'acpi', 'modeset', 'procfs', 'proc_utils')}
         check_kernel_sources(texts)
-        print('PASS: kernel-client, guard and PM callback source declarations and control flow match the required checks:', directory)
+        print('PASS: kernel-client, guard, PM callback and PM notifier source declarations and control flow match the required checks:', directory)
 
 
 if __name__ == '__main__':
