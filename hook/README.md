@@ -729,16 +729,23 @@ These tests have run on the Legion, all with the patched driver core
     suspended again 40.9 seconds after it became active. The wake delivered
     the 12 requests that the hook held, every error count stayed at 0, and all
     12 criteria passed.
+  - A hybrid sleep on 2026-11-12, which UPower started at 4% battery: the
+    kernel wrote the image and suspended to RAM with the hook loaded, and the
+    hook attached again when the laptop woke 40 minutes later. Since that wake
+    NVIDIA's driver treats the GPU as suspended, for the reason in
+    [WRITEUP.md](../WRITEUP.md#waking-from-a-hybrid-sleep), which does not
+    involve the hook. A day later the hook reported `active`, with 172
+    requests received and delivered and every error count at 0.
 
 These tests have not run: Ubuntu's unpatched driver core, loading at boot
-through `nvpcf-hook.service`, a system suspend with 0.1.2, a reboot or poweroff
-with the hook attached, a resume from hibernation, and recovery after a failed
-swap, which cannot run while `swap.sh` refuses every swap. A patched core can
-hide an interception defect, so the unpatched core has to be tested before the
-patched core is given up. `tests/check_hook_live.py --at-next-boot` runs the
-check once after the next boot. That run also checks that the unpatched core
-is loaded and that `nvpcf-hook.service` ran, and it reports how the previous
-boot ended.
+through `nvpcf-hook.service`, a plain system suspend with 0.1.2, a reboot or
+poweroff with the hook attached, a resume from hibernation, and recovery after
+a failed swap, which cannot run while `swap.sh` refuses every swap. A patched
+core can hide an interception defect, so the unpatched core has to be tested
+before the patched core is given up. `tests/check_hook_live.py --at-next-boot`
+runs the check once after the next boot. That run also checks that the
+unpatched core is loaded and that `nvpcf-hook.service` ran, and it reports how
+the previous boot ended.
 
 At a reboot or poweroff, NVIDIA's `nv_pci_shutdown` calls
 `nv_pci_remove_helper(pci_dev, false)`, which returns before it shuts the

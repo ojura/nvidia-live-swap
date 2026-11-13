@@ -371,10 +371,12 @@ these commands, the next boot loads the modules without the fix.
 
 [WRITEUP.md](WRITEUP.md) describes the firmware and driver code behind the
 problem, the two patches, the measurements, and how each script and test works.
-It also describes two things about NVIDIA's 615.71.09 driver on this laptop
+It also describes three things about NVIDIA's 615.71.09 driver on this laptop
 that the repository does not fix: [other wakes of the
-GPU](WRITEUP.md#other-wakes-of-the-gpu), and a [resume from
-hibernation](WRITEUP.md#resume-from-hibernation) that failed.
+GPU](WRITEUP.md#other-wakes-of-the-gpu), a [resume from
+hibernation](WRITEUP.md#resume-from-hibernation) that failed, and a [wake from
+a hybrid sleep](WRITEUP.md#waking-from-a-hybrid-sleep) after which the GPU
+stays powered and unusable until a reboot.
 [hook/README.md](hook/README.md) describes nvpcf_hook's design and its checks.
 
 [pr1299]: https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1299

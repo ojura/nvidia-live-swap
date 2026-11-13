@@ -249,8 +249,10 @@ detaching fences. Such a change has not been written or tested.
 
 With 615.71.09 the laptop writes a hibernation image. On 2026-11-10 the resume
 from it failed, because the boot kernel's initramfs held NVIDIA's modules.
-Since a rebuild later that day it does not hold them, and a resume has not run
-since then.
+Since a rebuild later that day it does not hold them, and a resume from an
+image has not run since then. [Waking from a hybrid
+sleep](#waking-from-a-hybrid-sleep) describes what happens when the laptop
+wakes before the image is needed.
 
 UPower's `CriticalPowerAction` is `HybridSleep`, its default, so at UPower's
 `PercentageAction` systemd starts a hybrid sleep: the kernel writes a
@@ -338,9 +340,95 @@ The next hybrid sleep at low battery tests the first change, if its image
 write finishes and the battery runs out before the charger is connected. A
 failed restore then loses only the session that the empty battery would end
 anyway. With the charger connected in time, the laptop resumes from RAM, and
-the restore does not run. At UPower's `PercentageAction` of 2%, two of the
-three image writes above did not finish. 4% gives the write about four minutes
-at 50 W.
+the restore does not run. That happened on 2026-11-12, and the next section
+describes the state it left NVIDIA's driver in. At UPower's `PercentageAction`
+of 2%, two of the three image writes above did not finish. 4% gives the write
+about four minutes at 50 W.
+
+## Waking from a hybrid sleep
+
+When the laptop wakes from the suspend of a hybrid sleep, NVIDIA's 615.71.09
+driver goes on treating the GPU as suspended. The GPU then stays powered, and
+the driver refuses requests to it, until a reboot. The repository does not fix
+this.
+
+On 2026-11-12 at 13:23:58, UPower started a hybrid sleep at 4% battery. The
+kernel wrote the image, 11.5 GB before compression, in 17 seconds, and
+suspended to RAM. About 40 minutes later the laptop woke from that suspend, so
+the resume from the image did not run. The kernel logged:
+
+```
+ACPI: PM: Waking up from system sleep state S3
+WARNING: nvidia/nv.c:4688 at nv_restore_user_channels+0x57/0x200 [nvidia], CPU#31: systemd-sleep/1418804
+WARNING: nvidia/nv.c:4981 at nv_set_system_power_state.part.0+0x4c6/0x590 [nvidia], CPU#31: systemd-sleep/1418804
+NVRM: GPU0 _issueRpcAndWait: rpcSendMessage failed with status 0x00000011 for fn 103 sequence 223859!
+PM: hibernation: hibernation exit
+```
+
+Status 0x11 is `NV_ERR_GPU_NOT_FULL_POWER`
+(`kernel-open/common/inc/nvstatuscodes.h:46`). The driver logged that status
+90 times by 2026-11-13 at 14:45, 26 of them as `rm_power_source_change_event:
+Failed to handle Power Source change event, status=0x11`. On 2026-11-13 at
+19:30, 29.5 hours after the wake, the GPU and its root port were in D0,
+`runtime_status` read `active` in each of 100 samples over 20 seconds,
+`runtime_usage` was 1, and `/proc/driver/nvidia/gpus/0000:01:00.0/power`
+reported `Video Memory: Active`. The laptop had not suspended in between.
+
+The cause is in how the driver counts its suspends. It suspends the GPU from
+its PM notifier and again from its device callbacks. `nvidia_suspend` does the
+work on the first call and sets `NV_FLAG_SUSPENDED`. While that flag is set,
+each further call only increments `nvl->suspend_count` (`nv.c:4810-4814`).
+`nvidia_resume` decrements the count while it is not zero, and resumes the GPU
+and clears the flag only when the count is zero (`nv.c:4908-4926`). The `thaw`
+callback, `nv_pmops_thaw`, returns without calling `nvidia_resume`
+(`nv.c:5214-5219`). A hybrid sleep that wakes from its suspend runs these
+steps:
+
+1. `PM_HIBERNATION_PREPARE`: the notifier suspends the GPU and sets the flag.
+   The count is 0.
+2. The `freeze` callback increments the count to 1.
+3. The kernel takes the snapshot, and the `thaw` callback leaves the count
+   at 1.
+4. The kernel writes the image and suspends to RAM
+   (`kernel/power/hibernate.c:708-712` in Ubuntu's 7.0.0-42 kernel). The
+   `suspend` callback increments the count to 2.
+5. The laptop wakes, and the `resume` callback decrements the count to 1.
+6. `PM_POST_HIBERNATION`: the notifier calls `nvidia_resume`, which decrements
+   the count to 0 and returns. The GPU is not resumed, and the flag stays set.
+
+The notifier then restarts the user channels of a GPU that the driver has not
+resumed. That fails, and the two warnings are the `WARN_ON` lines for the
+failure in `nv_restore_user_channels` and in `nv_resume_devices`.
+
+A plain suspend has one increment and one decrement before the notifier's
+`nvidia_resume`, which then finds the count at 0 and resumes the GPU. A
+hibernation that resumes from its image does too: the image holds the count
+of step 2, and the `restore` callback decrements it (`nv.c:5221-5229`). That
+also covers a hybrid sleep whose battery runs out during the suspend. NVIDIA's
+systemd units cover suspend, hibernate and suspend-then-hibernate, and not
+hybrid sleep.
+
+By the source, later suspends do not repair the state. With the flag set, the
+notifier's own suspend only increments the count, so every later suspend or
+hibernation increments and decrements it equally often, and `nvidia_resume`
+does not reach the branch that resumes the GPU. That leaves unloading the
+driver, which `swap.sh` refuses on this laptop, or a reboot.
+
+nvpcf_hook 0.1.2 and the patched driver core were loaded during this hybrid
+sleep. The hook attached again after the wake, and a day later it reported
+`active` with every error count at 0. The count is in NVIDIA's kernel-open
+source, which Ubuntu's core and the patched core share.
+
+Two changes would avoid the state, and neither has been tried:
+
+- `CriticalPowerAction=Hibernate` in `/etc/UPower/UPower.conf`, in place of
+  `HybridSleep`. The laptop then powers off after it has written the image and
+  always resumes from the image, which is one of the paths above that count
+  correctly. It depends on the resume from the image, which has not run since
+  the initramfs lost NVIDIA's modules.
+- A `thaw` callback in NVIDIA's driver that undoes the `freeze` callback's
+  increment. This changes NVIDIA's kernel-open source, like the notifier change
+  in the section above.
 
 ## Scripts
 
