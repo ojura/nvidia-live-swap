@@ -37,12 +37,13 @@ There are two ways to install the fix:
 
 nvpcf_hook is experimental. Version 0.1.3 passes the automated tests and builds
 for kernels 6.8.0-149, 7.0.0-42 and 7.0.0-43, and has not been loaded. Version
-0.1.2 has run on the Legion with the patched driver core also loaded: it held
-the messages while the GPU slept, passed them on after a wake, and went through
-`detach` and `resume` twice. 0.1.3 adds the correction of NVIDIA's suspend
-count, which needs a hybrid sleep as its test. The hook has not been tested
-with Ubuntu's unchanged driver core, which is the case it is for, and not with
-loading at boot, a reboot or a resume from hibernation.
+0.1.2 has run on the Legion, first with the patched driver core also loaded and
+since 2026-11-15 with Ubuntu's unchanged driver core, loaded at boot: it held
+the messages while the GPU slept, passed them on after each wake, went through
+`detach` and `resume` twice, attached again after 18 suspends and three wakes
+from a hybrid sleep, and went through a shutdown. 0.1.3 adds the correction of
+NVIDIA's suspend count, which needs a hybrid sleep as its test. A resume from
+hibernation with the hook has not run yet.
 [hook/README.md](hook/README.md#tests-on-the-gpu) lists the tests that have
 run. [Switching from build.sh to
 nvpcf_hook](#switching-from-buildsh-to-nvpcf_hook) describes the first boot

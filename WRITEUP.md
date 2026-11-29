@@ -322,13 +322,13 @@ Two changes could make the resume work:
 
 - Keep NVIDIA's modules out of the initramfs, so that the boot kernel does not
   bind the GPU. The built-in screen runs on the Intel GPU, so the disk
-  passphrase prompt does not need them there. This is the state since
-  2026-11-10: the DKMS rebuild for Ubuntu's driver core compressed 7.0.0-42's
-  modules, the initramfs update after it left them out, and both 7.0 images
-  still have the resume setting, `RESUME=UUID=` of the swap partition, in
-  `conf/conf.d/zz-resume-auto`. A new kernel can bring the modules back: DKMS
-  built 7.0.0-42's first modules uncompressed. A dpkg diversion of the hook
-  keeps them out for every kernel.
+  passphrase prompt does not need them there. The DKMS rebuild for Ubuntu's
+  driver core on 2026-11-10 compressed 7.0.0-42's modules, the initramfs
+  update after it left them out, and the images keep the resume setting,
+  `RESUME=UUID=` of the swap partition, in `conf/conf.d/zz-resume-auto`. A
+  new kernel brings the modules back: DKMS built the first modules of
+  7.0.0-42 and of 7.0.0-44 uncompressed. A dpkg diversion of the hook keeps
+  them out for every kernel.
 - Patch `nv_pm_notifier` to treat `PM_RESTORE_PREPARE` as it treats
   `PM_HIBERNATION_PREPARE`, and `PM_POST_RESTORE` as it treats
   `PM_POST_HIBERNATION`. The second event matters when the resume fails for
@@ -341,9 +341,20 @@ write finishes and the battery runs out before the charger is connected. A
 failed restore then loses only the session that the empty battery would end
 anyway. With the charger connected in time, the laptop resumes from RAM, and
 the restore does not run. That happened on 2026-11-12, and the next section
-describes the state it left NVIDIA's driver in. At UPower's `PercentageAction`
+describes the state it left NVIDIA's driver in. The laptop has also woken from
+the suspend without the charger, as the next section lists. At UPower's `PercentageAction`
 of 2%, two of the three image writes above did not finish. 4% gives the write
 about four minutes at 50 W.
+
+The hybrid sleep of 2026-11-26 at 14:41, at 4%, wrote its image with 7.0.0-43
+and stayed in RAM until the battery was empty. GRUB boots the newest kernel,
+so the boot of 2026-11-27 at 11:23 ran 7.0.0-44, installed on 2026-11-25,
+whose initramfs held the five NVIDIA modules from DKMS's first build for that
+kernel. It loaded the image, 8.2 GB in 3.8 seconds, and abandoned the resume
+with the same `nv_pmops_freeze [nvidia] returns -5`. On 2026-11-29 a DKMS
+rebuild for 7.0.0-44 compressed its modules, with the same build ID as before,
+and the initramfs update after it left them out. The first change above has
+therefore not had its test yet.
 
 ## Waking from a hybrid sleep
 
@@ -373,6 +384,16 @@ Failed to handle Power Source change event, status=0x11`. On 2026-11-13 at
 `runtime_status` read `active` in each of 100 samples over 20 seconds,
 `runtime_usage` was 1, and `/proc/driver/nvidia/gpus/0000:01:00.0/power`
 reported `Video Memory: Active`. The laptop had not suspended in between.
+
+Three later hybrid sleeps, with Ubuntu's driver core and nvpcf_hook 0.1.2,
+woke from their suspend and logged the same two warnings. On 2026-11-21 at
+11:14, on battery right after a boot, the laptop woke within about 25 seconds
+and lost power two minutes later. On 2026-11-23 the sleep started at 13:50 at
+4%, and the laptop woke at 16:24 at 1%, still discharging, and lost power 10
+seconds later. On 2026-11-23 at 21:29, at 1% and charging, it woke after about
+a minute. A wake from the suspend discards the image, so the boots after the
+first two found no image to resume. The kernel log does not record what woke
+the laptop.
 
 The cause is in how the driver counts its suspends. It suspends the GPU from
 its PM notifier and again from its device callbacks. `nvidia_suspend` does the

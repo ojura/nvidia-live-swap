@@ -828,14 +828,35 @@ These tests have run on the Legion, all with the patched driver core
     involve the hook. A day later the hook reported `active`, with 172
     requests received and delivered and every error count at 0.
 
+Since 2026-11-15 the hook has run with Ubuntu's unpatched driver core, loaded
+at boot by `nvpcf-hook.service`:
+
+- 0.1.2 on kernels 7.0.0-43 and 7.0.0-44:
+  - `tests/check_hook_live.py --at-next-boot` ran on 2026-11-15 at 06:00, after
+    the first boot on 7.0.0-43, and all 15 criteria passed. Ubuntu's core was
+    loaded, the loaded nvidia module was the installed one, and
+    `nvpcf-hook.service` had run the loader successfully. In 60 seconds of
+    balanced the firmware raised eight notifications, each held in 4 to 19
+    microseconds while the GPU stayed suspended. A wake with
+    `tests/check_egl.c` delivered the 11 held requests, the GPU suspended again
+    40.9 seconds after it became active, every error count stayed at 0, and
+    the probe was armed after the wake.
+  - Up to 2026-11-29 the laptop suspended to RAM 18 times, and the hook
+    attached again after each resume.
+  - Three hybrid sleeps woke from their suspend, on 2026-11-21 and twice on
+    2026-11-23. Each wake logged NVIDIA's two warnings from
+    [WRITEUP.md](../WRITEUP.md#waking-from-a-hybrid-sleep), and the hook
+    attached again.
+  - The shutdown of 2026-11-23 at 21:32 ran with the hook attached, and the
+    boot two minutes later loaded it again.
+  - The resume from hibernation of 2026-11-27 failed in the boot kernel, where
+    the hook is not loaded, for the reason in
+    [WRITEUP.md](../WRITEUP.md#resume-from-hibernation).
+
 Version 0.1.3 has not been loaded. These tests have not run: the correction
-of NVIDIA's suspend count in a hybrid sleep that wakes from its suspend,
-Ubuntu's unpatched driver core, loading at boot through `nvpcf-hook.service`,
-a plain system suspend with 0.1.2 or 0.1.3, a reboot or poweroff with the hook
-attached, a resume from hibernation, and recovery after a failed swap, which
-cannot run while `swap.sh` refuses every swap. A patched core can hide an
-interception defect, so the unpatched core has to be tested before the patched
-core is given up.
+of NVIDIA's suspend count in a hybrid sleep that wakes from its suspend, a
+plain system suspend with 0.1.3, a resume from hibernation, and recovery after
+a failed swap, which cannot run while `swap.sh` refuses every swap.
 `tests/check_hook_live.py --at-next-boot` runs the check once after the next
 boot. That run also checks that the unpatched core is loaded and that
 `nvpcf-hook.service` ran, and it reports how the previous boot ended.
