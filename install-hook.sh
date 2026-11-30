@@ -13,9 +13,11 @@
 # removed. The script installs the files that lib.sh lists in HOOK_TOOLS in
 # /usr/local/lib/nvpcf-hook, enables nvpcf-hook.service, which loads the hook
 # at boot, and downloads NVIDIA's source archive for each NVIDIA version that
-# DKMS lists. It does not load the hook. WRITEUP.md describes the rules for
-# versions, source directories, kernels, failed installs and old versions, and
-# the exit statuses.
+# DKMS lists. It does not load the hook. It also installs initramfs/zz-no-nvidia
+# as /etc/initramfs-tools/hooks/zz-no-nvidia, which keeps NVIDIA's modules out
+# of every initramfs, and updates each image in /boot that still holds them.
+# WRITEUP.md describes the rules for versions, source directories, kernels,
+# failed installs and old versions, and the exit statuses.
 set -u
 usage() { echo "usage: install-hook.sh [--no-enable]" >&2; exit 2; }
 # The arguments are checked by count and one by one, so that an empty
@@ -30,6 +32,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 DIR=$here
 . "$here/lib.sh"
 UNIT=/etc/systemd/system/nvpcf-hook.service
+INITRAMFS_HOOK=/etc/initramfs-tools/hooks/zz-no-nvidia
 # The files of hook/ that DKMS's build reads. Files that a build in hook/
 # generates, such as nvpcf_hook.mod.c, are not part of the source.
 SOURCES=(Kbuild Makefile dkms.conf nvpcf_hook.c build_id.h lifecycle.h state.h text.h)
@@ -116,6 +119,11 @@ remove_source() {
         if [ -f "$d/$f" ] && [ ! -L "$d/$f" ]; then rm -f -- "$d/$f"; fi
     done
     rmdir -- "$d" 2>/dev/null || echo "== kept $d, which holds files that are not nvpcf-hook's source"
+}
+# Exit status 0 if the initramfs listing $1, from lsinitramfs, holds an NVIDIA
+# DKMS module or the firmware directory of an NVIDIA driver version.
+nvidia_in_initramfs() {
+    grep -qE '(^|/)updates/dkms/nvidia[^/]*\.ko|(^|/)firmware/nvidia/[0-9]' <<<"$1"
 }
 # Exit status 0 if version $1 is installed for some kernel.
 installed_anywhere() {
@@ -311,6 +319,28 @@ else
     systemctl daemon-reload || failed+=("systemctl daemon-reload")
     echo "== installed nvpcf-hook.service without enabling it; it is $(systemctl is-enabled nvpcf-hook.service 2>/dev/null || true)"
 fi
+# initramfs/zz-no-nvidia removes NVIDIA's modules from each image that
+# update-initramfs builds from now on. An existing image that holds them gets
+# rebuilt, and the listing afterwards has to show them gone, because
+# update-initramfs exits with status 0 without writing when /boot is read-only.
+install -D -m 0755 "$here/initramfs/zz-no-nvidia" "$INITRAMFS_HOOK" || fail "could not install $INITRAMFS_HOOK"
+for img in /boot/initrd.img-*; do
+    [ -f "$img" ] || continue
+    k=${img#/boot/initrd.img-}
+    if ! listing=$(lsinitramfs "$img"); then
+        failed+=("$k: could not list $img")
+        continue
+    fi
+    nvidia_in_initramfs "$listing" || continue
+    echo "== $img holds NVIDIA's modules; updating it"
+    if ! update-initramfs -u -k "$k"; then
+        failed+=("$k: update-initramfs failed, so $img still holds NVIDIA's modules")
+    elif ! listing=$(lsinitramfs "$img"); then
+        failed+=("$k: could not list $img after update-initramfs")
+    elif nvidia_in_initramfs "$listing"; then
+        failed+=("$k: $img still holds NVIDIA's modules after update-initramfs")
+    fi
+done
 for v in "${versions[@]}"; do
     "$HOOK_LIB/load-hook.sh" --fetch "$v" || failed+=("NVIDIA $v: source archive not downloaded")
 done

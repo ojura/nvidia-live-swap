@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 """Run install-hook.sh as an ordinary user, against a mock dkms that keeps
 state, and a throwaway directory in place of /usr/src, /lib/modules,
-/var/lib/dkms, /usr/local/lib/nvpcf-hook, /etc/systemd/system and
-/var/cache/nvpcf-hook.
+/var/lib/dkms, /usr/local/lib/nvpcf-hook, /etc/systemd/system,
+/etc/initramfs-tools/hooks, /boot and /var/cache/nvpcf-hook.
 
 The mock dkms follows /usr/sbin/dkms 3.0.11. It records which versions are
 added, which are built and which is installed for each kernel, and keeps the
@@ -79,7 +79,21 @@ kernel-open tree in /usr/src. So the installed checker has to find its
 references, expected_dispatcher.c, expected_procfs_wrappers.h and
 expected_pm_callbacks.c, in the directory that install-hook.sh filled. This
 needs at least one
-/usr/src/nvidia-<version> tree."""
+/usr/src/nvidia-<version> tree. The fresh install also checks that
+initramfs/zz-no-nvidia is installed unchanged in /etc/initramfs-tools/hooks
+with mode 755.
+
+In the initramfs cases, an image in /boot is a text file that lists its
+paths, which the mock lsinitramfs prints. The mock update-initramfs writes a
+new image and renames it over the old one. When zz-no-nvidia is installed, the
+new image leaves out the NVIDIA DKMS modules and the driver's firmware
+directory; tests/check_initramfs_hook.py tests the hook itself with real
+builds. install-hook.sh has to update exactly the images that hold NVIDIA's
+modules, after it has installed the hook. It has to end with status 1 and name
+the kernel when update-initramfs fails, when it exits 0 without writing, as it
+does when /boot is read-only, or when an image cannot be listed, and it still
+updates the other images. The cases without images in /boot run neither
+lsinitramfs nor update-initramfs."""
 import hashlib
 import json
 import os
@@ -268,6 +282,25 @@ elif cmd == 'cp':
     sources, dest = args[args.index('--') + 1:-1], Path(args[-1])
     shutil.copy(sources[0], dest / Path(sources[0]).name)
     sys.exit(1)
+elif cmd == 'lsinitramfs':
+    img = Path(args[-1])
+    if img.name in cfg.get('lsinitramfs_fails', []):
+        print(f'cpio: {img}: Input/output error', file=sys.stderr)
+        sys.exit(1)
+    print(img.read_text(), end='')
+elif cmd == 'update-initramfs':
+    k = opt('-k')
+    if k in cfg.get('update_initramfs_fails', []):
+        sys.exit(1)
+    if k in cfg.get('update_initramfs_writes_nothing', []):
+        sys.exit(0)
+    img = root / 'boot' / f'initrd.img-{k}'
+    lines = img.read_text().splitlines()
+    if (root / 'etc/initramfs-tools/hooks/zz-no-nvidia').exists():
+        lines = [l for l in lines if not re.search(r'/updates/dkms(/nvidia|$)|/firmware/nvidia/', l)]
+    new = img.with_name(img.name + '.new')
+    new.write_text(''.join(l + '\n' for l in lines))
+    new.rename(img)
 '''
 
 failures = []
@@ -358,8 +391,10 @@ def run(name, cfg, headers=(RUNNING, OTHER), args=(), installed=None, runs=1, re
         conf.write_text(re.sub(r'^PACKAGE_VERSION=".*"$', f'PACKAGE_VERSION="{package_version}"',
                                conf.read_text(), flags=re.M))
     shutil.copy(SRC / 'nvpcf-hook.service', scripts / 'nvpcf-hook.service')
+    shutil.copytree(SRC / 'initramfs', scripts / 'initramfs')
     paths = (('/usr/local/lib/nvpcf-hook', f'{root}/usr/local/lib/nvpcf-hook'),
              ('/etc/systemd/system/', f'{root}/etc/systemd/system/'),
+             ('/etc/initramfs-tools/hooks/', f'{root}/etc/initramfs-tools/hooks/'), ('/boot/', f'{root}/boot/'),
              ('/usr/src/', f'{root}/usr/src/'), ('/lib/modules/', f'{root}/lib/modules/'),
              ('/var/lib/dkms/', f'{root}/var/lib/dkms/'), ('/var/cache/nvpcf-hook', f'{root}/cache'))
     for f in ('install-hook.sh', 'load-hook.sh', 'lib.sh'):
@@ -394,6 +429,9 @@ def run(name, cfg, headers=(RUNNING, OTHER), args=(), installed=None, runs=1, re
             'enabled': ['enable', 'nvpcf-hook.service'] in [a for c, a in calls if c == 'systemctl'],
             'systemctl': [a for c, a in calls if c == 'systemctl'],
             'archives': sorted(f.name for f in (root / 'cache').iterdir()),
+            'initramfs_hook': root / 'etc/initramfs-tools/hooks/zz-no-nvidia',
+            'initramfs_calls': [[c, a] for c, a in calls if c in ('lsinitramfs', 'update-initramfs')],
+            'updated': [a[a.index('-k') + 1] for c, a in calls if c == 'update-initramfs'],
             'sources': sorted(d.name for d in (root / 'usr/src').iterdir()) if (root / 'usr/src').exists() else [],
             'registered_new': sorted(f.name for f in registered_new.iterdir()) if registered_new.is_dir() else None,
             'root': root, 'scripts': scripts}
@@ -458,6 +496,63 @@ check(r, r['archives'] == ['open-gpu-kernel-modules-615.71.09.tar.gz'],
       f"downloads NVIDIA's source archive for the installed version, got {r['archives']}")
 check(r, r['new'] == NEW, f"registers PACKAGE_VERSION from hook/dkms.conf, {NEW}, got {r['state']['added']}")
 latest_is_new(r)
+hook = r['initramfs_hook']
+check(r, hook.is_file() and hook.read_bytes() == (SRC / 'initramfs/zz-no-nvidia').read_bytes()
+      and hook.stat().st_mode & 0o777 == 0o755,
+      'installs an unchanged copy of initramfs/zz-no-nvidia in /etc/initramfs-tools/hooks with mode 755')
+check(r, r['initramfs_calls'] == [], f"runs neither lsinitramfs nor update-initramfs without images in /boot, got {r['initramfs_calls']}")
+
+# An image that holds NVIDIA's modules and the driver's firmware, and one that
+# holds only files whose names contain nvidia.
+WITH_NVIDIA = ('usr/lib/modules/{k}/kernel/drivers/net/ethernet/nvidia/forcedeth.ko.zst\n'
+               'usr/lib/modules/{k}/updates/dkms\n'
+               'usr/lib/modules/{k}/updates/dkms/nvidia.ko\n'
+               'usr/lib/modules/{k}/updates/dkms/nvidia-drm.ko\n'
+               'usr/lib/firmware/nvidia/615.71.09\n'
+               'usr/lib/firmware/nvidia/615.71.09/gsp_ga10x.bin\n'
+               'etc/modprobe.d/nvidia-graphics-drivers-kms.conf\n')
+WITHOUT_NVIDIA = ('usr/lib/modules/{k}/kernel/drivers/net/ethernet/nvidia/forcedeth.ko.zst\n'
+                  'etc/modprobe.d/nvidia-graphics-drivers-kms.conf\n')
+
+
+def images(kernels):
+    """A prepare function that puts an image for each kernel in /boot."""
+    def prepare(root):
+        (root / 'boot').mkdir()
+        for k, text in kernels.items():
+            (root / 'boot' / f'initrd.img-{k}').write_text(text.format(k=k))
+    return prepare
+
+
+def image(r, k):
+    return (r['root'] / 'boot' / f'initrd.img-{k}').read_text()
+
+
+INITRAMFS_MOCKS = ('lsinitramfs', 'update-initramfs')
+r = run('initramfs', {}, prepare=images({RUNNING: WITH_NVIDIA, OTHER: WITHOUT_NVIDIA}), mocks=INITRAMFS_MOCKS)
+check(r, r['exit'] == 0 and r['updated'] == [RUNNING],
+      f"exits with status 0 and updates only the image that holds NVIDIA's modules, got status {r['exit']} and {r['updated']}")
+check(r, image(r, RUNNING) == WITHOUT_NVIDIA.format(k=RUNNING) and image(r, OTHER) == WITHOUT_NVIDIA.format(k=OTHER),
+      f"leaves both images without NVIDIA's modules and firmware, got:\n{image(r, RUNNING)}")
+check(r, r['state']['installed'] == {RUNNING: NEW, OTHER: NEW}, f"installs the module as well, got {r['state']['installed']}")
+
+r = run('initramfs-update-fails', {'update_initramfs_fails': [RUNNING, OTHER]},
+        prepare=images({RUNNING: WITH_NVIDIA, OTHER: WITH_NVIDIA}), mocks=INITRAMFS_MOCKS)
+check(r, r['exit'] == 1 and r['updated'] == sorted([RUNNING, OTHER]) and r['out'].count('update-initramfs failed') == 2
+      and f'{RUNNING}: update-initramfs failed' in r['out'],
+      f"tries every image and exits with status 1, naming each kernel, got status {r['exit']} and {r['updated']}")
+
+r = run('initramfs-update-writes-nothing', {'update_initramfs_writes_nothing': [RUNNING]},
+        prepare=images({RUNNING: WITH_NVIDIA, OTHER: WITH_NVIDIA}), mocks=INITRAMFS_MOCKS)
+check(r, r['exit'] == 1 and f"{RUNNING}: {r['root']}/boot/initrd.img-{RUNNING} still holds NVIDIA's modules" in r['out']
+      and image(r, OTHER) == WITHOUT_NVIDIA.format(k=OTHER),
+      f"exits with status 1 when update-initramfs writes nothing, and updates the other image, got status {r['exit']}")
+
+r = run('initramfs-unreadable', {'lsinitramfs_fails': [f'initrd.img-{OTHER}']},
+        prepare=images({RUNNING: WITH_NVIDIA, OTHER: WITH_NVIDIA}), mocks=INITRAMFS_MOCKS)
+check(r, r['exit'] == 1 and f'{OTHER}: could not list' in r['out'] and r['updated'] == [RUNNING]
+      and image(r, RUNNING) == WITHOUT_NVIDIA.format(k=RUNNING),
+      f"exits with status 1 for an image it cannot list, and updates the other one, got status {r['exit']} and {r['updated']}")
 
 r = run('upgrade', {}, installed={RUNNING: OLD, OTHER: OLD})
 check(r, r['exit'] == 0 and r['state']['installed'] == {RUNNING: r['new'], OTHER: r['new']},

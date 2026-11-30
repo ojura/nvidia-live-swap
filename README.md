@@ -68,8 +68,8 @@ Run the scripts from the repository directory.
   DKMS lists. DKMS is the system that rebuilds drivers for each installed
   kernel. `build.sh` also updates each of these kernels' initramfs, the image
   that the kernel runs before it mounts the root filesystem, because that
-  image can hold its own copy of the driver. The patched driver loads at the
-  next boot.
+  image holds its own copy of the driver unless `initramfs/zz-no-nvidia` is
+  installed. The patched driver loads at the next boot.
 - `sudo ./swap.sh --check` lists the programs that have the NVIDIA GPU open, and
   says whether a swap can go ahead now. It only reads the state of the system.
 - `sudo ./swap.sh` unloads the NVIDIA kernel modules and loads the modules
@@ -80,7 +80,11 @@ Run the scripts from the repository directory.
 - `sudo ./install-hook.sh` installs nvpcf_hook with DKMS for the installed
   kernels, together with its loader and a systemd unit that runs the loader at
   boot. With `--no-enable`, it installs the unit without enabling it; a unit
-  that is already enabled stays enabled. `sudo
+  that is already enabled stays enabled. It also installs
+  `initramfs/zz-no-nvidia` in `/etc/initramfs-tools/hooks`. That hook keeps
+  NVIDIA's modules out of every initramfs, because the restore of a
+  hibernation image fails when the boot kernel has loaded them from there. The
+  script also rebuilds each image in `/boot` that still holds them. `sudo
   /usr/local/lib/nvpcf-hook/load-hook.sh` loads the hook now. The loader checks
   the loaded NVIDIA driver's code first, and loads the hook only if the checks
   pass.
@@ -285,7 +289,8 @@ message again.
 A kernel update keeps the fix. DKMS builds the new kernel's modules from
 `/usr/src/nvidia-<version>`, which has the patched core as long as the dpkg
 diversion is in place. The kernel package builds the new kernel's initramfs
-after DKMS has built the modules, so the initramfs gets the patched copies.
+after DKMS has built the modules, so an initramfs that holds the driver gets
+the patched copies.
 
 ## Switching from build.sh to nvpcf_hook
 
@@ -333,7 +338,9 @@ loaded.
    `sudo dkms install -m nvidia -v <version> -k <kernel>`. Then run
    `sudo update-initramfs -u -k <kernel>` for each of these kernels and for the
    running kernel, if `/boot/initrd.img-<kernel>` exists, so that each
-   initramfs holds the new version's modules.
+   initramfs that holds the modules gets the new version's. With
+   `initramfs/zz-no-nvidia` installed, the images do not hold them, and this
+   update can be left out.
 4. With `build.sh`, run `sudo ./build.sh <version>`. With nvpcf_hook, skip this
    step.
 5. Reboot.
@@ -369,8 +376,10 @@ Without `--force`, `dkms build` skips a kernel whose modules are already built.
 Leave out `update-initramfs` for a kernel that does not have
 `/boot/initrd.img-<kernel>`. The initramfs can hold its own copy of the nvidia
 modules, which the kernel loads before it mounts the root filesystem, so
-without the update the next boot still loads the modules with the fix. After
-these commands, the next boot loads the modules without the fix.
+without the update the next boot still loads the modules with the fix. With
+`initramfs/zz-no-nvidia` installed, the initramfs does not hold them, and the
+update can be left out too. After these commands, the next boot loads the
+modules without the fix.
 
 ## Technical details
 
@@ -381,7 +390,9 @@ that the patches do not fix: [other wakes of the
 GPU](WRITEUP.md#other-wakes-of-the-gpu), a [resume from
 hibernation](WRITEUP.md#resume-from-hibernation) that failed, and a [wake from
 a hybrid sleep](WRITEUP.md#waking-from-a-hybrid-sleep) after which the GPU
-stays powered and unusable until a reboot. nvpcf_hook 0.1.3 corrects the third.
+stays powered and unusable until a reboot. The resume failed because the
+initramfs held NVIDIA's modules, and `initramfs/zz-no-nvidia` keeps them out.
+nvpcf_hook 0.1.3 corrects the third.
 [hook/README.md](hook/README.md) describes nvpcf_hook's design and its checks.
 
 [pr1299]: https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1299

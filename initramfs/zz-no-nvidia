@@ -1,0 +1,39 @@
+#!/bin/sh
+# Keep NVIDIA's DKMS modules and their firmware out of the initramfs.
+#
+# With nvidia in the initramfs, the boot kernel binds the GPU before it
+# restores a hibernation image, and the restore fails because nv_pmops_freeze
+# returns -5 (WRITEUP.md, "Resume from hibernation"). The built-in screen runs
+# on the Intel GPU, so the disk passphrase prompt does not need nvidia.
+# Ubuntu's framebuffer-nvidia hook copies the uncompressed nvidia*.ko files of
+# updates/dkms, and DKMS builds a new kernel's first modules uncompressed.
+#
+# mkinitramfs runs the hooks in /etc/initramfs-tools/hooks after all packaged
+# hooks, and runs depmod after them, so this hook needs no PREREQ, and
+# modules.dep leaves out the removed modules. install-hook.sh installs this
+# file as /etc/initramfs-tools/hooks/zz-no-nvidia.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+prereqs) prereqs; exit 0 ;;
+esac
+
+for dir in "${DESTDIR}/usr/lib/modules/${version}/updates/dkms" \
+           "${DESTDIR}/lib/modules/${version}/updates/dkms"; do
+	for mod in "$dir"/nvidia*.ko*; do
+		[ -e "$mod" ] || continue
+		drv=$(modinfo -F version "$mod" 2>/dev/null)
+		rm -f "$mod"
+		[ "${verbose:-}" = y ] && echo "zz-no-nvidia: removed ${mod#"${DESTDIR}"}"
+		if [ -n "$drv" ]; then
+			for fw in "${DESTDIR}/usr/lib/firmware/nvidia/$drv" "${DESTDIR}/lib/firmware/nvidia/$drv"; do
+				[ -d "$fw" ] && rm -rf "$fw" && [ "${verbose:-}" = y ] && echo "zz-no-nvidia: removed ${fw#"${DESTDIR}"}"
+			done
+		fi
+	done
+done
+# Remove the directories that the removals left empty. rmdir keeps a directory
+# that still holds files.
+rmdir "${DESTDIR}/usr/lib/firmware/nvidia" "${DESTDIR}/usr/lib/firmware" 2>/dev/null
+rmdir "${DESTDIR}/usr/lib/modules/${version}/updates/dkms" "${DESTDIR}/usr/lib/modules/${version}/updates" 2>/dev/null
+exit 0

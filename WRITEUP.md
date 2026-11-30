@@ -247,12 +247,12 @@ detaching fences. Such a change has not been written or tested.
 
 ## Resume from hibernation
 
-With 615.71.09 the laptop writes a hibernation image. On 2026-11-10 the resume
-from it failed, because the boot kernel's initramfs held NVIDIA's modules.
-Since a rebuild later that day it does not hold them, and a resume from an
-image has not run since then. [Waking from a hybrid
-sleep](#waking-from-a-hybrid-sleep) describes what happens when the laptop
-wakes before the image is needed.
+With 615.71.09 the laptop writes a hibernation image. On 2026-11-10 and on
+2026-11-27 the resume from it failed, because the boot kernel's initramfs held
+NVIDIA's modules. Since 2026-11-30, `initramfs/zz-no-nvidia` keeps them out of
+every image, and a resume from an image has not run since then. [Waking from
+a hybrid sleep](#waking-from-a-hybrid-sleep) describes what happens when the
+laptop wakes before the image is needed.
 
 UPower's `CriticalPowerAction` is `HybridSleep`, its default, so at UPower's
 `PercentageAction` systemd starts a hybrid sleep: the kernel writes a
@@ -322,13 +322,15 @@ Two changes could make the resume work:
 
 - Keep NVIDIA's modules out of the initramfs, so that the boot kernel does not
   bind the GPU. The built-in screen runs on the Intel GPU, so the disk
-  passphrase prompt does not need them there. The DKMS rebuild for Ubuntu's
-  driver core on 2026-11-10 compressed 7.0.0-42's modules, the initramfs
-  update after it left them out, and the images keep the resume setting,
-  `RESUME=UUID=` of the swap partition, in `conf/conf.d/zz-resume-auto`. A
-  new kernel brings the modules back: DKMS built the first modules of
-  7.0.0-42 and of 7.0.0-44 uncompressed. A dpkg diversion of the hook keeps
-  them out for every kernel.
+  passphrase prompt does not need them there. Ubuntu's hook copies the modules
+  only while they are uncompressed, and DKMS builds a new kernel's first
+  modules uncompressed, so the images of 7.0.0-42 and 7.0.0-44 got them.
+  `initramfs/zz-no-nvidia`, which `install-hook.sh` installs in
+  `/etc/initramfs-tools/hooks`, removes them and the driver's firmware
+  directory from every image, compressed or not. The
+  [install-hook.sh](#install-hooksh) section describes it. The images keep the
+  resume setting, `RESUME=UUID=` of the swap partition, in
+  `conf/conf.d/zz-resume-auto`.
 - Patch `nv_pm_notifier` to treat `PM_RESTORE_PREPARE` as it treats
   `PM_HIBERNATION_PREPARE`, and `PM_POST_RESTORE` as it treats
   `PM_POST_HIBERNATION`. The second event matters when the resume fails for
@@ -353,8 +355,9 @@ whose initramfs held the five NVIDIA modules from DKMS's first build for that
 kernel. It loaded the image, 8.2 GB in 3.8 seconds, and abandoned the resume
 with the same `nv_pmops_freeze [nvidia] returns -5`. On 2026-11-29 a DKMS
 rebuild for 7.0.0-44 compressed its modules, with the same build ID as before,
-and the initramfs update after it left them out. The first change above has
-therefore not had its test yet.
+and the initramfs update after it left them out. Since 2026-11-30,
+`zz-no-nvidia` keeps them out of both 7.0 images. The first change above has
+not had its test yet.
 
 ## Waking from a hybrid sleep
 
@@ -809,11 +812,15 @@ modules from before the rebuild.
 
 DKMS compresses a kernel's modules with zstd when that kernel's `modules.dep`
 lists compressed modules at build time (`/usr/sbin/dkms`, lines 218-227), and
-the hook skips compressed files. On the Legion, DKMS built the first 7.0.0-42
-modules uncompressed, and that kernel's initramfs held the five nvidia modules.
-The rebuild for Ubuntu's driver core on 2026-11-10 built them compressed, like
-7.0.0-38's, and since then neither 7.0 initramfs holds an nvidia module. `build.sh` updates every image either way, so that each matches the
-installed files.
+`framebuffer-nvidia` skips compressed files. apt sets up a new kernel's
+headers package before its image and modules packages, and the headers
+package's `/etc/kernel/header_postinst.d/dkms` builds the modules while that
+kernel's `modules.dep` does not exist yet (`/var/log/apt/term.log` of
+2026-11-25 for 7.0.0-44). So a new kernel's first modules come out
+uncompressed, and the images of 7.0.0-42 and 7.0.0-44 held the five nvidia
+modules. `initramfs/zz-no-nvidia`, which `install-hook.sh` installs, removes
+them from every image. `build.sh` updates every image either way, so that an
+image without that hook matches the installed files.
 
 `build.sh` runs `update-initramfs -u -k <kernel>` for each kernel whose
 `/boot/initrd.img-<kernel>` exists, right after that kernel's `dkms install`.
@@ -896,8 +903,9 @@ from `/sys/module/nvidia/notes`. It checks the module file with that build ID,
 which is the file `modprobe` would load, or DKMS's copy for the loaded version
 and the running kernel. It stops when it cannot find a file with the loaded
 build ID, because a check of a different file does not cover the loaded driver.
-One cause is an initramfs that holds an older copy of the driver than the
-installed files, as the [build.sh](#buildsh) section explains, so the message
+One cause, when `zz-no-nvidia` is not installed, is an initramfs that holds
+an older copy of the driver than the installed files, as the
+[build.sh](#buildsh) section explains, so the message
 names `update-initramfs -u -k <kernel>` and a reboot. The version comes from the
 matched file itself, and has to equal the loaded module's. After the checks
 pass, it loads `nvpcf_hook` with `expected_nvidia_build_id` set to the checked
@@ -1029,9 +1037,10 @@ had the last build of a version, DKMS deletes that version from its tree, and
 the script removes its source directory: a rollback installs an older version
 from DKMS's build of it, and the last build of that version is gone. A failed
 removal ends the run with status 1 and keeps the older versions. A kernel that
-has its own modules but no headers is skipped. The initramfs hook copies only
-modules whose names start with `nvidia`, so the initramfs does not hold
-nvpcf_hook, and the script does not update it.
+has its own modules but no headers is skipped. Ubuntu's `framebuffer-nvidia`
+hook copies only modules whose names start with `nvidia`, so the initramfs
+does not hold nvpcf_hook, and a new nvpcf_hook version needs no initramfs
+update.
 
 An older version that is not installed for any kernel is removed only after
 every kernel in the run has the new version installed and checked, including
@@ -1054,11 +1063,44 @@ so a first install can be tested before the hook loads at every boot. The
 script downloads the source archive for each NVIDIA version that DKMS lists.
 It does not load the hook.
 
+The script also installs `initramfs/zz-no-nvidia` as
+`/etc/initramfs-tools/hooks/zz-no-nvidia`, which keeps NVIDIA's modules out of
+the initramfs, for the reasons in [Resume from
+hibernation](#resume-from-hibernation). `mkinitramfs` runs all packaged hooks
+in `/usr/share/initramfs-tools/hooks`, then copies the modules that they
+queued, then runs the local hooks in `/etc/initramfs-tools/hooks`, and runs
+`depmod` last (`/usr/sbin/mkinitramfs`, lines 445-459 in initramfs-tools
+0.142ubuntu25.8). So the hook runs after `framebuffer-nvidia` without a
+`PREREQ`, and `modules.dep` in the image leaves out the removed modules.
+`framebuffer-nvidia` only adds the modules with `manual_add_modules`. The
+modprobe configuration has neither `softdep` nor `install` lines for nvidia,
+so inside the initramfs nvidia loads only through udev's device alias, and
+removing the files keeps it from loading there. The hook removes
+`updates/dkms/nvidia*.ko*`, compressed or not, then the firmware directory of
+the driver version that `modinfo` reads from each removed module, then the
+directories left empty. Copying `nvidia.ko` copies its firmware,
+`firmware/nvidia/615.71.09`, 112 MB; an image with the modules was 176.6 MB,
+and 83.9 MB without them. Three helper modules of the kernel that nvidia-drm
+pulls in stay: `drm_display_helper`, `cec` and `rc-core`. They lack device
+aliases, so udev does not load them, and other drivers can need them. A
+blacklist in `/etc/modprobe.d` would also reach the running system and stop
+nvidia from loading after boot, and a blacklist only in the image would leave
+the modules and firmware in it.
+
+After it installs the hook, the script lists each image in `/boot` with
+`lsinitramfs` and runs `update-initramfs -u -k <kernel>` for each image that
+holds an NVIDIA DKMS module or a firmware directory of an NVIDIA driver
+version. It lists the image again afterwards, because `update-initramfs` exits
+with status 0 without writing when `/boot` is read-only. An image that cannot
+be listed, a failed update, and an image that still holds the modules end the
+run with status 1, and the script goes on with the other images.
+
 It reads the DKMS state and works out the kernels before it changes anything.
 It stops there if a `dkms status` fails, or if the running kernel's headers
 are missing and that kernel does not have the version installed and passing
 the check. It exits with status 1 at the end if it skipped a kernel, if a build,
-install or check failed, or if an archive could not be downloaded.
+install or check failed, if an initramfs image still holds NVIDIA's modules or
+could not be listed, or if an archive could not be downloaded.
 
 ### trace.sh
 
@@ -1274,7 +1316,14 @@ the number of deliveries.
     without headers that has the new version installed and passes the check
     does not stop the script; one whose installed file does not pass it does;
   - `--no-enable`, which installs the unit without enabling it, and leaves a
-    unit that is enabled already as it is.
+    unit that is enabled already as it is;
+  - images in `/boot`, which are text files that list their paths, for a mock
+    `lsinitramfs` and a mock `update-initramfs`. With `zz-no-nvidia` installed,
+    the mock `update-initramfs` leaves out the NVIDIA modules and firmware.
+    The script has to update exactly the images that hold them, and to end
+    with status 1, naming the kernel, after a failed update, an update that
+    writes nothing, or an image that cannot be listed, while it still updates
+    the other images. Without images, it runs neither command.
 
   Every case that registers the new version checks, with `VER` from
   `/usr/sbin/dkms`, that DKMS would build the new version for the next
@@ -1286,7 +1335,19 @@ the number of deliveries.
   installed checker has to find `expected_dispatcher.c`,
   `expected_procfs_wrappers.h` and `expected_pm_callbacks.c` where
   `install-hook.sh` put them. This needs at least one
-  `/usr/src/nvidia-<version>` tree.
+  `/usr/src/nvidia-<version>` tree. It also checks that
+  `initramfs/zz-no-nvidia` is installed unchanged, with mode 755.
+- `tests/check_initramfs_hook.py` tests `initramfs/zz-no-nvidia` with two real
+  `mkinitramfs` builds for the running kernel, as an ordinary user, with a copy
+  of `/etc/initramfs-tools`. A test hook adds nvidia, nvidia-modeset and
+  nvidia-drm as `framebuffer-nvidia` does. Without `zz-no-nvidia`, the image
+  has to hold the three modules and the driver's firmware directory. With it,
+  the image has to hold exactly the other files, and the build's `modules.dep`
+  must not list a module of `updates/dkms`. Direct runs of the hook on
+  throwaway trees check that it removes an uncompressed and a compressed
+  NVIDIA module and the driver's firmware, keeps other modules and firmware,
+  and removes the directories it left empty. The test needs NVIDIA's DKMS
+  modules for the running kernel, and the builds take about 40 seconds.
 - `make -C hook check` runs nvpcf_hook's own tests, which
   [hook/README.md](hook/README.md) describes.
 - `tests/check_build.py` runs `build.sh` as an ordinary user, against mock
