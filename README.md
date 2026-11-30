@@ -35,8 +35,9 @@ There are two ways to install the fix:
   after a hybrid sleep, which otherwise leaves the GPU powered and unusable
   until a reboot ([WRITEUP.md](WRITEUP.md#waking-from-a-hybrid-sleep)).
 
-nvpcf_hook is experimental. Version 0.1.3 passes the automated tests and builds
-for kernels 6.8.0-149, 7.0.0-42 and 7.0.0-43, and has not been loaded. Version
+nvpcf_hook is experimental. Version 0.1.3 passes the automated tests, and since
+2026-11-30 it is installed on the Legion for kernels 6.8.0-151, 7.0.0-43 and
+7.0.0-44 and loads at the next boot; it has not been loaded yet. Version
 0.1.2 has run on the Legion, first with the patched driver core also loaded and
 since 2026-11-15 with Ubuntu's unchanged driver core, loaded at boot: it held
 the messages while the GPU slept, passed them on after each wake, went through
