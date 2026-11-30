@@ -853,9 +853,10 @@ at boot by `nvpcf-hook.service`:
     the hook is not loaded, for the reason in
     [WRITEUP.md](../WRITEUP.md#resume-from-hibernation).
 
-Version 0.1.3 is installed on the Legion since 2026-11-30, and its checker
-passes the installed 615.71.09 build (`load-hook.sh --check-disk`), but it has
-not been loaded yet. These tests have not run: the correction
+Version 0.1.3 runs on the Legion since the boot of 2026-11-30 at 07:23 with
+kernel 7.0.0-44: `nvpcf-hook.service` checked the loaded 615.71.09 build with
+the new PM callback checks, and the hook attached, with state `active` and
+`guards_registered` 1. These tests have not run: the correction
 of NVIDIA's suspend count in a hybrid sleep that wakes from its suspend, a
 plain system suspend with 0.1.3, a resume from hibernation, and recovery after
 a failed swap, which cannot run while `swap.sh` refuses every swap.

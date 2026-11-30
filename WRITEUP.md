@@ -356,8 +356,10 @@ kernel. It loaded the image, 8.2 GB in 3.8 seconds, and abandoned the resume
 with the same `nv_pmops_freeze [nvidia] returns -5`. On 2026-11-29 a DKMS
 rebuild for 7.0.0-44 compressed its modules, with the same build ID as before,
 and the initramfs update after it left them out. Since 2026-11-30,
-`zz-no-nvidia` keeps them out of both 7.0 images. The first change above has
-not had its test yet.
+`zz-no-nvidia` keeps them out of both 7.0 images. In the boot of 2026-11-30 at
+07:23, the first after that, nvidia loaded 10.3 seconds after the kernel
+started, after the root filesystem was mounted at 9.3 seconds, so it came from
+the root filesystem. The first change above has not had its test yet.
 
 ## Waking from a hybrid sleep
 
