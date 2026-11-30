@@ -856,7 +856,17 @@ at boot by `nvpcf-hook.service`:
 Version 0.1.3 runs on the Legion since the boot of 2026-11-30 at 07:23 with
 kernel 7.0.0-44: `nvpcf-hook.service` checked the loaded 615.71.09 build with
 the new PM callback checks, and the hook attached, with state `active` and
-`guards_registered` 1. These tests have not run: the correction
+`guards_registered` 1. `tests/check_hook_live.py`, run by hand at 07:47,
+passed 11 of its 12 criteria. In balanced the firmware raised query 0x48
+every 7 seconds, each call of NVIDIA's handler returned within 20.5
+microseconds, the hook counted one request per notification and held them
+while the GPU slept, and the wake with `tests/check_egl.c` delivered the held
+requests, with every error count at 0 and the probe armed afterwards. The
+criterion that failed requires the GPU to stay suspended through a trace: in
+all three traces it woke at times unrelated to the notifications, because a
+test suite started a new Xvfb for each test, and each start woke the GPU
+([WRITEUP.md](../WRITEUP.md#other-wakes-of-the-gpu)). These tests have not
+run: the correction
 of NVIDIA's suspend count in a hybrid sleep that wakes from its suspend, a
 plain system suspend with 0.1.3, a resume from hibernation, and recovery after
 a failed swap, which cannot run while `swap.sh` refuses every swap.

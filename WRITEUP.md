@@ -134,6 +134,14 @@ used the GPU is another. `trace.sh` does not record why the GPU wakes. The
 stack trace above came from the `rpm_resume` event with a `stacktrace` trigger,
 filtered to the GPU, in a separate tracing instance.
 
+Starting Xvfb with `+extension GLX` wakes the GPU once. On 2026-11-30 a test
+suite started a new Xvfb for each test, and the GPU woke about every 40
+seconds, in `performance` as well as in `balanced`. The stack trace of each
+wake began in the new Xvfb process: an NVIDIA ioctl, `rmapiAllocWithSecInfo`,
+reached `os_ref_dynamic_power` and resumed the GPU. The Xvfb process kept none
+of NVIDIA's device files open afterwards, so the GPU suspended again after
+about 20 seconds.
+
 ## Old firmware package during a version change
 
 The driver loads its GSP firmware from disk whenever it initializes the GPU. GSP
